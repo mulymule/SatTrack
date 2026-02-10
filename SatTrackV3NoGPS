@@ -1,0 +1,3319 @@
+#include <WiFi.h>
+#include <time.h>
+#include <TFT_eSPI.h>
+#include <Sgp4.h>
+#include <math.h>
+#include <esp_wifi.h>
+#include <WiFiClientSecure.h>
+#include <Preferences.h>
+#include <Wire.h>
+#include <FS.h>
+using fs::FS;
+#include <WebServer.h>
+#include <DNSServer.h>   // <-- ADDED (WiFi captive portal DNS)
+
+// =========================================================
+// DEBUG SWITCHES
+// =========================================================
+#define WIFI_DEBUG 0   // 0 = quiet, 1 = verbose WiFi
+
+// =========================================================
+// USER SETTINGS
+// =========================================================
+const char* WIFI_SSID = "";
+const char* WIFI_PASS = "";
+const char* NTP1 = "time.google.com";
+const char* NTP2 = "time.cloudflare.com";
+
+static const int BTN_TOGGLE_VIEW = 0;    // GPIO0 BOOT (active LOW)
+static const int BTN_NEXT_SAT    = 14;   // change if needed
+
+static const int FB_Y  = 2026, FB_MO = 1, FB_D = 5, FB_HH = 13, FB_MM = 22, FB_SS = 0;
+
+static const double DEF_LAT_DEG = 52.8986;
+static const double DEF_LON_DEG = -1.8645;
+static const double DEF_ALT_M   = 110.0;
+
+static const uint32_t TLE_SYNC_INTERVAL_MS = 6UL * 60UL * 60UL * 1000UL;
+static const uint32_t TLE_SYNC_MIN_GAP_MS  = 30UL * 1000UL;
+
+// =========================================================
+// DISPLAY (320x170)
+// =========================================================
+TFT_eSPI tft = TFT_eSPI();
+
+#ifndef TFT_BL
+#define TFT_BL 4
+#endif
+static constexpr int PIN_TFT_POWER = 15;
+
+static const int W = 320;
+static const int H = 170;
+
+static const int MAP_X = 0;
+static const int MAP_Y = 0;
+static const int MAP_W = 320;
+static const int MAP_H = 120;
+static const int TXT_Y = 124;
+
+// =========================================================
+// GLOBE VIEW LAYOUT (LEFT GLOBE + RIGHT INFO TABLE)
+// =========================================================
+static const int GLOBE_X = 0;
+static const int GLOBE_Y = 0;
+static const int GLOBE_W = 190;                 // left area
+static const int GLOBE_H = 120;
+static const int G_CX_G = GLOBE_X + (GLOBE_W/2);
+static const int G_CY_G = GLOBE_Y + (GLOBE_H/2);
+static const int G_R_G  = 54;
+
+static const int INFO_X = GLOBE_X + GLOBE_W;    // right column
+static const int INFO_Y = 0;
+static const int INFO_W = W - INFO_X;
+static const int INFO_H = 120;
+
+// 2D map uses full width
+static const int G_CX = MAP_X + MAP_W / 2;
+static const int G_CY = MAP_Y + MAP_H / 2;
+static const int G_R  = 56;
+
+// =========================================================
+// BATTERY 
+// =========================================================
+static constexpr int PIN_BAT_ADC = 4;
+static constexpr float BAT_DIVIDER = 2.0f;
+static constexpr float BAT_ADC_CAL = 1.06f;
+static constexpr int   BAT_READ_MS = 1000;
+
+static float bat_v = 0.0f;
+static int   bat_pct = -1;
+static uint32_t lastBatMs = 0;
+
+static inline float clampf(float x, float a, float b){ return x<a?a:(x>b?b:x); }
+
+static int lipoPctFromV(float v){
+  if (v >= 4.20f) return 100;
+  if (v <= 3.20f) return 0;
+  if (v > 3.70f){
+    float t = (v - 3.70f) / (4.20f - 3.70f);
+    return (int)lroundf(50.0f + t * 50.0f);
+  } else {
+    float t = (v - 3.20f) / (3.70f - 3.20f);
+    return (int)lroundf(t * 50.0f);
+  }
+}
+
+static float readBatteryVoltage(){
+  uint32_t mv = 0;
+#if defined(ARDUINO_ARCH_ESP32)
+  const int N = 8;
+  uint32_t acc = 0;
+  for(int i=0;i<N;i++){
+#if defined(analogReadMilliVolts)
+    acc += (uint32_t)analogReadMilliVolts(PIN_BAT_ADC);
+#else
+    acc += (uint32_t)analogRead(PIN_BAT_ADC) * 3300UL / 4095UL;
+#endif
+    delay(2);
+  }
+  mv = acc / N;
+#else
+  mv = 0;
+#endif
+  float v = (mv / 1000.0f) * BAT_DIVIDER * BAT_ADC_CAL;
+  return v;
+}
+
+static void batteryTick(){
+  uint32_t now = millis();
+  if (lastBatMs && (now - lastBatMs) < BAT_READ_MS) return;
+  lastBatMs = now;
+
+  float v = readBatteryVoltage();
+  if (bat_v <= 0.01f) bat_v = v;
+  else bat_v = bat_v * 0.85f + v * 0.15f;
+
+  bat_pct = lipoPctFromV(bat_v);
+}
+
+// Small battery badge (bottom-right, inset)
+void drawBatteryBadge() {
+  static int last_drawn_pct = -999;
+  static uint32_t last_draw_ms = 0;
+
+  batteryTick();
+
+  uint32_t now = millis();
+  bool timeRefresh = (now - last_draw_ms) > 2000;
+  if (!timeRefresh && bat_pct == last_drawn_pct) return;
+
+  last_drawn_pct = bat_pct;
+  last_draw_ms = now;
+
+  const int badgeW = 64;
+  const int badgeH = 16;
+  const int bx = W - badgeW - 4;   // inset from edge
+  const int by = H - badgeH - 3;   // inset from edge
+
+  tft.fillRect(bx, by, badgeW, badgeH, TFT_BLACK);
+
+  int x = bx + 2;
+  int y = by + 3;
+  int bw = 22;
+  int bh = 10;
+
+  tft.drawRect(x, y, bw, bh, TFT_LIGHTGREY);
+  tft.fillRect(x + bw, y + 3, 2, 4, TFT_LIGHTGREY);
+
+  int fillw = (int)lroundf((bw - 2) * (clampf(bat_pct, 0, 100) / 100.0f));
+  uint16_t col = (bat_pct >= 50) ? TFT_GREEN : (bat_pct >= 20 ? TFT_ORANGE : TFT_RED);
+  tft.fillRect(x + 1, y + 1, fillw, bh - 2, col);
+
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setCursor(bx + 28, by + 4);
+  if (bat_pct < 0) tft.print("--%");
+  else tft.printf("%d%%", bat_pct);
+}
+
+// =========================================================
+// SGP4 / TRACK
+// =========================================================
+Sgp4 sat;
+static const int TRACK_MINUTES = 100;
+static const int STEP_SECONDS  = 60;
+static int ORBIT_SECONDS = 6000;
+static int TRACK_SECONDS = TRACK_MINUTES * 60;
+
+// =========================================================
+// TIME / NETWORK
+// =========================================================
+static const time_t TIME_OK_EPOCH = 1700000000;
+
+static bool useFallbackTime = true;
+static time_t fallbackEpoch = 0;
+static uint32_t fallbackMillis = 0;
+
+enum NetState : uint8_t { NET_IDLE = 0, NET_CONNECTING, NET_WAIT_NTP, NET_OK };
+static NetState netState = NET_IDLE;
+
+static uint32_t netStateSinceMs = 0;
+static uint32_t lastNetAttemptMs = 0;
+static uint32_t lastNetLogMs = 0;
+
+static const uint32_t WIFI_RETRY_MS             = 15000;
+static const uint32_t WIFI_CONNECT_TIMEOUT_MS   = 15000;
+static const uint32_t NTP_WAIT_TIMEOUT_MS       = 60000;
+
+static bool sntpStarted = false;
+static uint8_t beaconTimeouts = 0;
+static int lastWifiDiscReason = -1;
+
+// CACHE FOR NEXT PASSESS VIEW
+static char passRowCache1[3][40] = { "", "", "" };
+static char passRowCache2[3][24] = { "", "", "" };
+
+// =========================================================
+// VIEW + UI
+// =========================================================
+enum ViewMode : uint8_t {
+  VIEW_2D = 0,
+  VIEW_GLOBE = 1,
+  VIEW_PASSES = 2,
+  VIEW_AIM = 3,
+  VIEW_POV = 4,
+  VIEW_INFO = 5,
+  VIEW_SATLIST = 6
+};
+
+static ViewMode viewMode = VIEW_2D;
+static ViewMode lastViewMode = VIEW_2D;
+static ViewMode lastNormalView = VIEW_2D;
+
+static bool needFullRedraw = true;
+static uint32_t lastFullDrawMs = 0;
+static const uint32_t FULL_REDRAW_MS = 2000;
+
+static const uint32_t DEBOUNCE_MS = 40;
+static const uint32_t LONG_PRESS_MS = 900;
+static bool viewPressing = false;
+static uint32_t viewPressStartMs = 0;
+static bool longPressFired = false;
+
+static bool lastBtnViewRaw = true;
+static bool stableBtnView  = true;
+static uint32_t lastBtnViewChangeMs = 0;
+
+static bool lastBtnSatRaw = true;
+static bool stableBtnSat  = true;
+static uint32_t lastBtnSatChangeMs = 0;
+
+static char lastLine2[48] = "";
+static char lastLine3[48] = "";
+static char lastTopLine[64] = "";
+
+static uint32_t overlayUntilMs = 0;
+static char overlayText[64] = "";
+
+static uint8_t satListPage = 0;
+static bool tleSyncInProgress = false;
+static uint32_t lastTextMs = 0;
+
+static bool passesStaticDrawn = false;            // <-- only defined ONCE
+static uint32_t lastPassScreenUpdateMs = 0;       // <-- fixed casing
+
+// =========================================================
+// PASS PREDICTION
+// =========================================================
+struct PassInfo {
+  time_t riseUtc;
+  time_t setUtc;
+  double maxEl;
+  time_t maxElUtc;
+  double azRise;
+  double azSet;
+  int durationSec;
+};
+
+static PassInfo passList[3];
+static int passCount = 0;
+static uint32_t lastPassCalcMs = 0;
+static const uint32_t PASS_RECALC_MS = 30000;
+
+// =========================================================
+// SAT DATABASE
+// =========================================================
+Preferences prefs;
+static const int NUM_SATS = 20;
+
+struct SatEntry {
+  char name[26];
+  uint32_t catnr;
+  char l1[72];
+  char l2[72];
+  bool hasTLE;
+};
+
+static SatEntry sats[NUM_SATS];
+
+static const struct { const char* name; uint32_t catnr; } DEFAULT_SATS[NUM_SATS] = {
+  { "ISS",            25544 },
+  { "HST",            20580 },
+  { "NOAA 15",        25338 },
+  { "NOAA 18",        28654 },
+  { "NOAA 19",        33591 },
+  { "METEOR-M2",      40069 },
+  { "METEOR-M2-3",    57166 },
+  { "METEOR-M2-4",    59051 },
+  { "SUOMI NPP",      37849 },
+  { "NOAA-20",        43013 },
+  { "NOAA-21",        54234 },
+  { "METOP-A",        29499 },
+  { "METOP-B",        38771 },
+  { "METOP-C",        43689 },
+  { "TERRA",          25994 },
+  { "AQUA",           27424 },
+  { "LANDSAT 8",      39084 },
+  { "SENTINEL-2A",    40697 },
+  { "SENTINEL-2B",    42063 },
+  { "SENTINEL-3A",    41335 },
+};
+
+static int currentSatIdx = 7;
+static uint32_t enabledMask = 0xFFFFFFFFu;
+
+static double obsLatDeg = DEF_LAT_DEG;
+static double obsLonDeg = DEF_LON_DEG;
+static double obsAltM   = DEF_ALT_M;
+
+static bool didSyncThisBoot = false;
+static bool syncNowRequested = false;
+
+static time_t lastTleSyncUtc = 0;
+static char lastTleSyncMsg[32] = "never";
+static uint32_t lastSyncAttemptMs = 0;
+
+static char EMB_TLE1[] = "1 59051U 24039A   26005.27015750  .00000051  00000-0  42343-4 0  9994";
+static char EMB_TLE2[] = "2 59051  98.6799 326.8140 0006016 284.3765  75.6745 14.22405767 96100";
+
+// =========================================================
+// WEB CONFIGURATOR
+// =========================================================
+WebServer server(80);
+static bool webStarted = false;
+
+// =========================================================
+// WIFI SETUP PORTAL (ADDED)
+// - Uses same WebServer 'server' on port 80 (cannot run two servers on same port).
+// - When portal active, it temporarily installs portal handlers.
+// - When connected, it stops portal DNS and restores your existing web configurator behaviour.
+// =========================================================
+static DNSServer wifiDns;
+static const byte WIFI_DNS_PORT = 53;
+
+static bool wifiPortalActive = false;
+static bool wifiPortalHandlersInstalled = false;
+
+static uint8_t wifiFailCount = 0;                 // counts repeated failures before portal
+static const uint8_t WIFI_FAILS_BEFORE_PORTAL = 3;
+
+static Preferences wifiPrefs;
+static char savedWifiSsid[64] = "";
+static char savedWifiPass[64] = "";
+
+static const char* WIFI_PREF_NS = "wificfg";
+static const char* WIFI_PREF_SSID_KEY = "ssid";
+static const char* WIFI_PREF_PASS_KEY = "pass";
+
+// Portal AP details
+static const char* WIFI_PORTAL_AP_PREFIX = "SatTrack-Setup";
+static const char* WIFI_PORTAL_AP_PASS   = "SatTrack";    // >=8 chars
+static const bool  WIFI_PORTAL_USE_PASS  = false;
+
+static String wifiPortalHtml(const String& msg = "") {
+  String html;
+  html.reserve(1400);
+  html += "<!doctype html><html><head><meta charset='utf-8'>"
+          "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+          "<title>WiFi Setup</title>"
+          "<style>"
+          "body{font-family:system-ui,Arial,sans-serif;margin:16px;max-width:520px}"
+          "input,button{width:100%;padding:12px;margin:8px 0;font-size:16px}"
+          ".msg{padding:12px;background:#f4f4f4;border-radius:10px;margin:12px 0}"
+          ".small{color:#555;font-size:.9em}"
+          "</style></head><body>";
+  html += "<h2>WiFi Setup</h2>";
+  if (msg.length()) html += "<div class='msg'>" + msg + "</div>";
+  html += "<form method='POST' action='/wifi_save'>"
+          "<label>SSID</label><input name='ssid' required maxlength='63'/>"
+          "<label>Password</label><input name='pass' type='password' maxlength='63'/>"
+          "<button type='submit'>Save & Connect</button>"
+          "</form>";
+  html += "<p class='small'>If this page doesn't load automatically, visit <b>192.168.4.1</b></p>";
+  html += "</body></html>";
+  return html;
+}
+
+static void loadWifiCreds() {
+  wifiPrefs.begin(WIFI_PREF_NS, true);
+  String s = wifiPrefs.getString(WIFI_PREF_SSID_KEY, "");
+  String p = wifiPrefs.getString(WIFI_PREF_PASS_KEY, "");
+  wifiPrefs.end();
+
+  s.trim(); p.trim();
+
+  memset(savedWifiSsid, 0, sizeof(savedWifiSsid));
+  memset(savedWifiPass, 0, sizeof(savedWifiPass));
+  if (s.length() > 0) strncpy(savedWifiSsid, s.c_str(), sizeof(savedWifiSsid) - 1);
+  if (p.length() > 0) strncpy(savedWifiPass, p.c_str(), sizeof(savedWifiPass) - 1);
+}
+
+static void saveWifiCreds(const char* ssid, const char* pass) {
+  wifiPrefs.begin(WIFI_PREF_NS, false);
+  wifiPrefs.putString(WIFI_PREF_SSID_KEY, ssid ? ssid : "");
+  wifiPrefs.putString(WIFI_PREF_PASS_KEY, pass ? pass : "");
+  wifiPrefs.end();
+  loadWifiCreds();
+}
+
+static void wifiPortalHandleRoot() {
+  server.send(200, "text/html", wifiPortalHtml());
+}
+
+static void wifiPortalHandleSave() {
+  String ssid = server.arg("ssid");
+  String pass = server.arg("pass");
+  ssid.trim(); pass.trim();
+
+  if (ssid.length() == 0) {
+    server.send(400, "text/html", wifiPortalHtml("SSID cannot be empty."));
+    return;
+  }
+
+  saveWifiCreds(ssid.c_str(), pass.c_str());
+
+  server.send(200, "text/html", wifiPortalHtml("Saved. Attempting to connect..."));
+
+  // Kick back to STA connect immediately
+  wifiFailCount = 0;
+  sntpStarted = false;
+  WiFi.mode(WIFI_STA);
+  wifiReliabilityTuning();
+  WiFi.disconnect(false);
+  delay(100);
+
+  if (strlen(savedWifiPass) == 0) WiFi.begin(savedWifiSsid);
+  else WiFi.begin(savedWifiSsid, savedWifiPass);
+
+  netState = NET_CONNECTING;
+  netStateSinceMs = millis();
+  lastNetAttemptMs = millis();
+}
+
+static void wifiPortalHandleNotFound() {
+  // Captive-portal-ish redirect to the portal root
+  server.sendHeader("Location", String("http://") + WiFi.softAPIP().toString(), true);
+  server.send(302, "text/plain", "");
+}
+
+static void installWifiPortalHandlers() {
+  if (wifiPortalHandlersInstalled) return;
+
+  server.stop();
+  delay(10);
+
+  server.on("/", HTTP_GET, wifiPortalHandleRoot);
+  server.on("/wifi_save", HTTP_POST, wifiPortalHandleSave);
+  server.onNotFound(wifiPortalHandleNotFound);
+
+  server.begin();
+  wifiPortalHandlersInstalled = true;
+}
+
+void showOverlay(const char* msg, uint32_t ms = 1200);
+
+static void startWifiPortal() {
+  if (wifiPortalActive) return;
+
+  // Stop normal web configurator if it was running (same server object)
+  if (webStarted) {
+    server.stop();
+    webStarted = false;
+  }
+
+  WiFi.mode(WIFI_AP);
+  delay(50);
+
+  uint32_t chip = (uint32_t)ESP.getEfuseMac();
+  String apSsid = String(WIFI_PORTAL_AP_PREFIX) + "-" + String((uint32_t)(chip & 0xFFFF), HEX);
+
+  if (WIFI_PORTAL_USE_PASS) WiFi.softAP(apSsid.c_str(), WIFI_PORTAL_AP_PASS);
+  else WiFi.softAP(apSsid.c_str());
+
+  delay(200);
+
+  IPAddress apIP = WiFi.softAPIP(); // usually 192.168.4.1
+  wifiDns.start(WIFI_DNS_PORT, "*", apIP);
+
+  installWifiPortalHandlers();
+
+  wifiPortalActive = true;
+
+  char msg[80];
+  snprintf(msg, sizeof(msg), "WiFi setup: join %s", apSsid.c_str());
+  showOverlay(msg, 2600);
+  needFullRedraw = true;
+}
+
+static void stopWifiPortalIfActive() {
+  if (!wifiPortalActive) return;
+
+  wifiDns.stop();
+  server.stop();
+  wifiPortalHandlersInstalled = false;
+
+  WiFi.softAPdisconnect(true);
+  wifiPortalActive = false;
+
+  // After portal stops, your normal web server will re-start when WiFi is connected
+  needFullRedraw = true;
+}
+
+static void wifiPortalTick() {
+  if (!wifiPortalActive) return;
+  wifiDns.processNextRequest();
+  server.handleClient();
+}
+
+// =========================================================
+// AIM VIEW
+// =========================================================
+static bool aimStaticDrawn = false;
+static int lastAimDotX = -999, lastAimDotY = -999;
+static char lastAimBottom[48] = "";
+
+// =========================================================
+// IMU POV (BNO055)
+// =========================================================
+static constexpr int I2C_SDA = 43;
+static constexpr int I2C_SCL = 44;
+static constexpr uint8_t BNO_ADDR = 0x29;
+
+static constexpr uint8_t REG_CHIP_ID   = 0x00;
+static constexpr uint8_t REG_PAGE_ID   = 0x07;
+static constexpr uint8_t REG_OPR_MODE  = 0x3D;
+static constexpr uint8_t REG_PWR_MODE  = 0x3E;
+static constexpr uint8_t REG_SYS_TRIG  = 0x3F;
+
+static constexpr uint8_t REG_QUAT_LSB  = 0x20;
+static constexpr uint8_t REG_CALIB     = 0x35;
+
+static constexpr uint32_t I2C_HZ = 400000;
+
+// POV screen
+static constexpr int SCR_W = 320;
+static constexpr int SCR_H = 170;
+static constexpr int CX = SCR_W / 2;
+static constexpr int CY = SCR_H / 2;
+
+static constexpr float SCALE = 95.0f;
+static constexpr float FOV_SCALE = 1.05f;
+
+static constexpr int MERIDIANS = 10;
+static constexpr int ALT_RINGS = 4;
+static constexpr int STEPS     = 32;
+
+// SAT TRACK ON DOME
+static constexpr int   SAT_TRACK_SECS   = 12 * 60;
+static constexpr int   SAT_TRACK_STEP_S = 10;
+static constexpr bool  SAT_DRAW_TRACK   = true;
+static constexpr bool  SAT_DRAW_MARKER  = true;
+static constexpr bool  SAT_DRAW_VECTOR  = true;
+
+static uint32_t lastTrackBuildMs = 0;
+static constexpr uint32_t TRACK_BUILD_PERIOD_MS = 1000;
+static constexpr int TRACK_MAX = (SAT_TRACK_SECS / SAT_TRACK_STEP_S) + 2;
+
+static float trackAz[TRACK_MAX];
+static float trackEl[TRACK_MAX];
+static int   trackN = 0;
+
+static constexpr float BODY_FWD_X = 0.0f;
+static constexpr float BODY_FWD_Y = -1.0f;
+static constexpr float BODY_FWD_Z = 0.0f;
+
+static constexpr float DECLINATION_DEG = 0.0f;
+static constexpr float WORLD_YAW_OFFSET_DEG = -90.0f;
+
+static constexpr int WORLD_SIGN_X = -1;
+static constexpr int WORLD_SIGN_Y = +1;
+static constexpr int WORLD_SIGN_Z = +1;
+
+// =========================================================
+// POV CAMERA AXIS REMAP (BODY -> CAMERA)
+// Camera convention used by projectToScreen():
+//   +X = screen right
+//   +Y = screen up
+//   +Z = into screen (depth / forward)
+//
+// These map which IMU BODY axis becomes camera X/Y/Z.
+// axis: 0=X, 1=Y, 2=Z   sign: +1 or -1
+// =========================================================
+static constexpr int CAM_X_AXIS = 0;   // try BODY Y -> screen X
+static constexpr int CAM_X_SIGN = -1;
+
+static constexpr int CAM_Y_AXIS = 2;   // try BODY Z -> screen Y (up)
+static constexpr int CAM_Y_SIGN = +1;
+
+static constexpr int CAM_Z_AXIS = 1;   // try BODY X -> camera Z (forward/depth)
+static constexpr int CAM_Z_SIGN = -1;
+
+
+TFT_eSprite fb = TFT_eSprite(&tft);
+
+static bool imu_ok = false;
+static uint8_t imu_cal = 0;
+static float imu_qw = 1.0f, imu_qx = 0.0f, imu_qy = 0.0f, imu_qz = 0.0f;
+static float imu_az_deg = 0.0f;
+static float imu_el_deg = 0.0f;
+static uint32_t imu_nextRetryMs = 0;
+static uint32_t imu_retryDelayMs = 1000;        // start retry at 1s
+static const uint32_t IMU_RETRY_MAX_MS = 30000; // cap retries at 30s
+
+
+static uint32_t fps_last_ms = 0;
+static uint32_t fps_frames = 0;
+static float fps_value = 0.0f;
+
+// =========================================================
+// WIFI RELIABILITY
+// =========================================================
+static void wifiReliabilityTuning() {
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.setSleep(false);
+  esp_wifi_set_ps(WIFI_PS_NONE);
+  esp_wifi_set_inactive_time(WIFI_IF_STA, 30);
+  esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+  WiFi.setTxPower(WIFI_POWER_19_5dBm);
+}
+
+// =========================================================
+// UTIL: TIME
+// =========================================================
+int64_t days_from_civil(int y, unsigned m, unsigned d) {
+  y -= m <= 2;
+  const int era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = (unsigned)(y - era * 400);
+  const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + (int)doe - 719468;
+}
+
+time_t epoch_utc(int y, int mo, int d, int hh, int mm, int ss) {
+  int64_t days = days_from_civil(y, (unsigned)mo, (unsigned)d);
+  int64_t t = days * 86400LL + hh * 3600LL + mm * 60LL + ss;
+  return (time_t)t;
+}
+
+void setFallbackClockStart() {
+  useFallbackTime = true;
+  fallbackEpoch = epoch_utc(FB_Y, FB_MO, FB_D, FB_HH, FB_MM, FB_SS);
+  fallbackMillis = millis();
+}
+
+time_t getNowUtc() {
+  if (!useFallbackTime) {
+    time_t now = time(nullptr);
+    if (now >= TIME_OK_EPOCH) return now;
+  }
+  return fallbackEpoch + (time_t)((millis() - fallbackMillis) / 1000UL);
+}
+
+bool waitForTime(uint32_t timeoutMs) {
+  struct tm tmCheck;
+  uint32_t start = millis();
+  while (millis() - start < timeoutMs) {
+    if (getLocalTime(&tmCheck, 200)) {
+      time_t now = time(nullptr);
+      return now >= TIME_OK_EPOCH;
+    }
+    delay(50);
+  }
+  return false;
+}
+
+// Needed by Info/SatList views
+static inline void formatUtcDateTime(time_t t, char* out, size_t n) {
+  if (t <= 0) { snprintf(out, n, "never"); return; }
+  struct tm tm{}; gmtime_r(&t, &tm);
+  snprintf(out, n, "%04d-%02d-%02d %02d:%02d",
+           tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min);
+}
+
+// =========================================================
+// UTIL: OVERLAY
+// =========================================================
+void showOverlay(const char* msg, uint32_t ms) {
+  strncpy(overlayText, msg, sizeof(overlayText));
+  overlayText[sizeof(overlayText) - 1] = '\0';
+  overlayUntilMs = millis() + ms;
+}
+
+void drawOverlayIfActive() {
+  if (overlayUntilMs == 0) return;
+  if ((int32_t)(millis() - overlayUntilMs) >= 0) {
+    overlayUntilMs = 0;
+    overlayText[0] = '\0';
+    return;
+  }
+  tft.fillRect(0, 0, W - 64, 16, TFT_BLACK);
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+  tft.setCursor(2, 4);
+  tft.print(overlayText);
+}
+
+void drawTleSyncBanner() {
+  tft.fillRect(0, 0, W, 20, TFT_BLACK);
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+  tft.setCursor(2, 6);
+  tft.print("TLE Sync in progress... please wait");
+}
+
+void printLineIfChanged(int x, int y, const char* s, char* cache, size_t cacheLen, uint16_t fg) {
+  if (strncmp(s, cache, cacheLen) == 0) return;
+  strncpy(cache, s, cacheLen);
+  cache[cacheLen - 1] = '\0';
+
+  tft.setTextSize(1);
+  tft.setTextColor(fg, TFT_BLACK);
+  tft.setCursor(x, y);
+
+  char padded[64];
+  snprintf(padded, sizeof(padded), "%-44s", s);
+  tft.print(padded);
+}
+
+static inline uint8_t satListPagesTotal() { return 3; }
+static inline void satListPageRange(uint8_t page, int &startIdx, int &count) {
+  if (page == 0) { startIdx = 0;  count = 7; }
+  else if (page == 1) { startIdx = 7;  count = 7; }
+  else { startIdx = 14; count = 6; }
+}
+
+// =========================================================
+// UTIL: 2D PROJECTION
+// =========================================================
+static inline int lonToX(double lonDeg) {
+  while (lonDeg < -180) lonDeg += 360;
+  while (lonDeg >  180) lonDeg -= 360;
+  double u = (lonDeg + 180.0) / 360.0;
+  int x = MAP_X + (int)lround(u * (MAP_W - 1));
+  if (x < MAP_X) x = MAP_X;
+  if (x > MAP_X + MAP_W - 1) x = MAP_X + MAP_W - 1;
+  return x;
+}
+
+static inline int latToY(double latDeg) {
+  if (latDeg >  90) latDeg =  90;
+  if (latDeg < -90) latDeg = -90;
+  double v = (90.0 - latDeg) / 180.0;
+  int y = MAP_Y + (int)lround(v * (MAP_H - 1));
+  if (y < MAP_Y) y = MAP_Y;
+  if (y > MAP_Y + MAP_H - 1) y = MAP_Y + MAP_H - 1;
+  return y;
+}
+
+void drawGrid2D() {
+  tft.fillRect(MAP_X, MAP_Y, MAP_W, MAP_H, TFT_BLACK);
+  tft.drawRect(MAP_X, MAP_Y, MAP_W, MAP_H, TFT_DARKGREY);
+
+  for (int lat = -60; lat <= 60; lat += 30) {
+    tft.drawFastHLine(MAP_X + 1, latToY(lat), MAP_W - 2, TFT_DARKGREY);
+  }
+  for (int lon = -120; lon <= 120; lon += 60) {
+    tft.drawFastVLine(lonToX(lon), MAP_Y + 1, MAP_H - 2, TFT_DARKGREY);
+  }
+}
+
+// =========================================================
+// UTIL: 3D GLOBE PROJECTION
+// =========================================================
+static inline double deg2rad(double d) { return d * M_PI / 180.0; }
+
+bool globeProjectTo(double latDeg, double lonDeg,
+                    double lat0Deg, double lon0Deg,
+                    int &x, int &y,
+                    int cx, int cy, int r)
+{
+  double lat = deg2rad(latDeg), lon = deg2rad(lonDeg);
+  double lat0 = deg2rad(lat0Deg), lon0 = deg2rad(lon0Deg);
+  double dlon = lon - lon0;
+
+  double cosc = sin(lat0)*sin(lat) + cos(lat0)*cos(lat)*cos(dlon);
+  if (cosc <= 0) return false;
+
+  double xx = cos(lat) * sin(dlon);
+  double yy = cos(lat0)*sin(lat) - sin(lat0)*cos(lat)*cos(dlon);
+
+  x = (int)lround(cx + xx * r);
+  y = (int)lround(cy - yy * r);
+  return true;
+}
+
+bool globeProject(double latDeg, double lonDeg, double lat0Deg, double lon0Deg, int &x, int &y) {
+  return globeProjectTo(latDeg, lonDeg, lat0Deg, lon0Deg, x, y, G_CX, G_CY, G_R);
+}
+
+void drawWireGlobeInto(double lat0Deg, double lon0Deg, int cx, int cy, int r, int clipX, int clipY, int clipW, int clipH) {
+  tft.fillRect(clipX, clipY, clipW, clipH, TFT_BLACK);
+  tft.drawRect(clipX, clipY, clipW, clipH, TFT_DARKGREY);
+  tft.drawCircle(cx, cy, r, TFT_DARKGREY);
+
+  for (int lat = -60; lat <= 60; lat += 30) {
+    int px=0, py=0; bool have=false;
+    for (int lon = -180; lon <= 180; lon += 6) {
+      int x,y; bool vis = globeProjectTo((double)lat, (double)lon, lat0Deg, lon0Deg, x, y, cx, cy, r);
+      if (vis) { if (have) tft.drawLine(px, py, x, y, TFT_DARKGREY); px=x; py=y; have=true; }
+      else have=false;
+    }
+  }
+
+  for (int lon = -180; lon < 180; lon += 30) {
+    int px=0, py=0; bool have=false;
+    for (int lat = -90; lat <= 90; lat += 3) {
+      int x,y; bool vis = globeProjectTo((double)lat, (double)lon, lat0Deg, lon0Deg, x, y, cx, cy, r);
+      if (vis) { if (have) tft.drawLine(px, py, x, y, TFT_DARKGREY); px=x; py=y; have=true; }
+      else have=false;
+    }
+  }
+}
+
+// =========================================================
+// SAT ICONS
+// =========================================================
+void drawSatIcon2D(int x, int y, uint16_t col) {
+  tft.fillCircle(x, y, 2, col);
+  tft.fillRect(x - 7, y - 1, 2, 2, col);
+  tft.fillRect(x + 6, y - 1, 2, 2, col);
+}
+
+void drawSatIconGlobe(int x, int y, uint16_t col) {
+  tft.fillCircle(x, y, 2, col);
+  tft.fillRect(x - 7, y - 1, 2, 2, col);
+  tft.fillRect(x + 6, y - 1, 2, 2, col);
+}
+
+// =========================================================
+// WIFI DIAGNOSTICS
+// =========================================================
+const char* wlStatusStr(wl_status_t s) {
+  switch (s) {
+    case WL_NO_SHIELD: return "WL_NO_SHIELD";
+    case WL_IDLE_STATUS: return "WL_IDLE_STATUS";
+    case WL_NO_SSID_AVAIL: return "WL_NO_SSID_AVAIL";
+    case WL_SCAN_COMPLETED: return "WL_SCAN_COMPLETED";
+    case WL_CONNECTED: return "WL_CONNECTED";
+    case WL_CONNECT_FAILED: return "WL_CONNECT_FAILED";
+    case WL_CONNECTION_LOST: return "WL_CONNECTION_LOST";
+    case WL_DISCONNECTED: return "WL_DISCONNECTED";
+    default: return "WL_???";
+  }
+}
+
+void netLogPeriodic() {
+#if WIFI_DEBUG
+  if (millis() - lastNetLogMs < 2000) return;
+  lastNetLogMs = millis();
+
+  wl_status_t st = WiFi.status();
+  Serial.print("[WiFi] status=");
+  Serial.print(wlStatusStr(st));
+  if (st == WL_CONNECTED) {
+    Serial.print(" RSSI=");
+    Serial.print(WiFi.RSSI());
+    Serial.print(" IP=");
+    Serial.print(WiFi.localIP());
+  }
+  Serial.println();
+#endif
+}
+
+void scanAndPrintWiFi() {
+#if WIFI_DEBUG
+  Serial.println("[WiFi] Scanning...");
+  int n = WiFi.scanNetworks(false, true);
+  Serial.printf("[WiFi] Scan complete: %d networks\n", n);
+  for (int i = 0; i < n; i++) {
+    Serial.printf("  %2d) RSSI %4d  ENC %d  SSID: %s\n",
+                  i + 1, (int)WiFi.RSSI(i), (int)WiFi.encryptionType(i), WiFi.SSID(i).c_str());
+    delay(5);
+  }
+  Serial.println("[WiFi] Scan end.");
+#endif
+}
+
+#if ESP_ARDUINO_VERSION_MAJOR >= 2
+void WiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+  switch (event) {
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+      wifiFailCount = 0;                // <-- ADDED
+      stopWifiPortalIfActive();         // <-- ADDED
+      netState = NET_WAIT_NTP;
+      netStateSinceMs = millis();
+
+      if (!sntpStarted) {
+        configTzTime("UTC0", NTP1, NTP2);
+        sntpStarted = true;
+      }
+      break;
+
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+      lastWifiDiscReason = (int)info.wifi_sta_disconnected.reason;
+      if (lastWifiDiscReason == 200) beaconTimeouts++;
+      else beaconTimeouts = 0;
+      sntpStarted = false;
+      break;
+
+    default:
+      break;
+  }
+}
+#endif
+
+// =========================================================
+// ORBIT PERIOD FROM TLE
+// =========================================================
+double parseMeanMotionRevPerDay(const char* tle2) {
+  if (!tle2) return 0.0;
+  size_t len = strlen(tle2);
+  if (len < 63) return 0.0;
+  char buf[16];
+  memset(buf, 0, sizeof(buf));
+  memcpy(buf, tle2 + 52, 11);
+  return atof(buf);
+}
+
+void computeOrbitSecondsFromLine2(const char* line2) {
+  double mm = parseMeanMotionRevPerDay(line2);
+  if (mm > 0.1) {
+    double periodMin = 1440.0 / mm;
+    ORBIT_SECONDS = (int)lround(periodMin * 60.0);
+  } else {
+    ORBIT_SECONDS = 6000;
+  }
+}
+
+// =========================================================
+// SAT HELPERS + NVS
+// =========================================================
+static inline bool satEnabled(int i) { return (enabledMask & (1u << i)) != 0; }
+static inline bool satValid(int i) { return sats[i].catnr != 0; }
+
+static void makeKey(char* out, size_t n, int idx, const char* suffix) {
+  snprintf(out, n, "s%02d%s", idx, suffix);
+}
+
+void saveConfigToNVS() {
+  prefs.begin("satdb", false);
+  prefs.putDouble("olat", obsLatDeg);
+  prefs.putDouble("olon", obsLonDeg);
+  prefs.putDouble("oalt", obsAltM);
+  prefs.putUInt("emask", enabledMask);
+  prefs.putInt("cur", currentSatIdx);
+
+  prefs.putLong("tlsync", (long)lastTleSyncUtc);
+  prefs.putString("tlmsg", lastTleSyncMsg);
+  prefs.end();
+}
+
+void loadConfigFromNVS() {
+  prefs.begin("satdb", true);
+  obsLatDeg = prefs.getDouble("olat", DEF_LAT_DEG);
+  obsLonDeg = prefs.getDouble("olon", DEF_LON_DEG);
+  obsAltM   = prefs.getDouble("oalt", DEF_ALT_M);
+  enabledMask = prefs.getUInt("emask", 0xFFFFFFFFu);
+  currentSatIdx = prefs.getInt("cur", 7);
+
+  lastTleSyncUtc = (time_t)prefs.getLong("tlsync", 0);
+  String m = prefs.getString("tlmsg", "never");
+  strncpy(lastTleSyncMsg, m.c_str(), sizeof(lastTleSyncMsg));
+  lastTleSyncMsg[sizeof(lastTleSyncMsg)-1] = '\0';
+  prefs.end();
+
+  if (currentSatIdx < 0 || currentSatIdx >= NUM_SATS) currentSatIdx = 0;
+}
+
+void saveSatSlotToNVS(int i) {
+  prefs.begin("satdb", false);
+  char key[8];
+  makeKey(key, sizeof(key), i, "c"); prefs.putUInt(key, sats[i].catnr);
+  makeKey(key, sizeof(key), i, "n"); prefs.putString(key, sats[i].name);
+  makeKey(key, sizeof(key), i, "1"); prefs.putString(key, sats[i].l1);
+  makeKey(key, sizeof(key), i, "2"); prefs.putString(key, sats[i].l2);
+  prefs.end();
+}
+
+void clearSatSlot(int i) {
+  sats[i].catnr = 0;
+  strncpy(sats[i].name, "(empty)", sizeof(sats[i].name));
+  sats[i].name[sizeof(sats[i].name)-1] = '\0';
+  sats[i].l1[0] = sats[i].l2[0] = '\0';
+  sats[i].hasTLE = false;
+
+  enabledMask &= ~(1u << i);
+  if (currentSatIdx == i) currentSatIdx = 0;
+
+  saveSatSlotToNVS(i);
+  saveConfigToNVS();
+}
+
+void loadSatSlotsFromNVS() {
+  prefs.begin("satdb", true);
+
+  for (int i = 0; i < NUM_SATS; i++) {
+    sats[i].catnr = DEFAULT_SATS[i].catnr;
+    strncpy(sats[i].name, DEFAULT_SATS[i].name, sizeof(sats[i].name));
+    sats[i].name[sizeof(sats[i].name)-1] = '\0';
+    sats[i].l1[0] = sats[i].l2[0] = '\0';
+    sats[i].hasTLE = false;
+
+    char key[8];
+    makeKey(key, sizeof(key), i, "c");
+    uint32_t cat = prefs.getUInt(key, 0xFFFFFFFFu);
+    if (cat != 0xFFFFFFFFu) sats[i].catnr = cat;
+
+    makeKey(key, sizeof(key), i, "n");
+    String nm = prefs.getString(key, "");
+    if (nm.length() > 0) {
+      strncpy(sats[i].name, nm.c_str(), sizeof(sats[i].name));
+      sats[i].name[sizeof(sats[i].name)-1] = '\0';
+    }
+
+    makeKey(key, sizeof(key), i, "1");
+    String l1 = prefs.getString(key, "");
+    makeKey(key, sizeof(key), i, "2");
+    String l2 = prefs.getString(key, "");
+
+    if (l1.length() > 0 && l2.length() > 0 && l1[0] == '1' && l2[0] == '2') {
+      strncpy(sats[i].l1, l1.c_str(), sizeof(sats[i].l1));
+      strncpy(sats[i].l2, l2.c_str(), sizeof(sats[i].l2));
+      sats[i].l1[sizeof(sats[i].l1)-1] = '\0';
+      sats[i].l2[sizeof(sats[i].l2)-1] = '\0';
+      sats[i].hasTLE = true;
+    }
+  }
+  prefs.end();
+
+  for (int i=0; i<NUM_SATS; i++) {
+    if (sats[i].catnr == 59051 && !sats[i].hasTLE) {
+      strncpy(sats[i].l1, EMB_TLE1, sizeof(sats[i].l1));
+      strncpy(sats[i].l2, EMB_TLE2, sizeof(sats[i].l2));
+      sats[i].l1[sizeof(sats[i].l1)-1] = '\0';
+      sats[i].l2[sizeof(sats[i].l2)-1] = '\0';
+      sats[i].hasTLE = true;
+    }
+  }
+}
+
+int findFirstEnabledSatWithTLE() {
+  for (int i=0;i<NUM_SATS;i++) if (satValid(i) && satEnabled(i) && sats[i].hasTLE) return i;
+  for (int i=0;i<NUM_SATS;i++) if (satValid(i) && sats[i].hasTLE) return i;
+  for (int i=0;i<NUM_SATS;i++) if (satValid(i)) return i;
+  return 0;
+}
+
+int findNextEnabledSatWithTLE(int fromIdx) {
+  int idx = fromIdx;
+  for (int tries = 0; tries < NUM_SATS; tries++) {
+    idx = (idx + 1) % NUM_SATS;
+    if (satValid(idx) && satEnabled(idx) && sats[idx].hasTLE) return idx;
+  }
+  return fromIdx;
+}
+
+static inline double normaliseAz(double az) {
+  while (az < 0) az += 360.0;
+  while (az >= 360.0) az -= 360.0;
+  return az;
+}
+
+void applyCurrentSatToSgp4() {
+  if (!satValid(currentSatIdx) || !sats[currentSatIdx].hasTLE) return;
+  sat.init(sats[currentSatIdx].name, sats[currentSatIdx].l1, sats[currentSatIdx].l2);
+  sat.site(obsLatDeg, obsLonDeg, obsAltM / 1000.0);
+  computeOrbitSecondsFromLine2(sats[currentSatIdx].l2);
+
+  aimStaticDrawn = false;
+  lastAimBottom[0] = '\0';
+  needFullRedraw = true;
+}
+
+// =========================================================
+// CelesTrak TLE fetch (HTTPS, insecure OK)
+// =========================================================
+static bool fetchTLE_CelesTrak(uint32_t catnr, char* outName, size_t nameN,
+                               char* outL1, size_t l1N,
+                               char* outL2, size_t l2N)
+{
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  const char* host = "celestrak.org";
+  String path = String("/NORAD/elements/gp.php?CATNR=") + String(catnr) + "&FORMAT=TLE";
+
+  if (!client.connect(host, 443)) return false;
+
+  client.print(String("GET ") + path + " HTTP/1.1\r\n" +
+               "Host: " + host + "\r\n" +
+               "User-Agent: TTGO-TLE/1.0\r\n" +
+               "Connection: close\r\n\r\n");
+
+  String status = client.readStringUntil('\n');
+  status.trim();
+  if (!status.startsWith("HTTP/1.1 200")) return false;
+
+  while (client.connected()) {
+    String line = client.readStringUntil('\n');
+    if (line == "\r" || line.length() == 0) break;
+  }
+
+  String ln0 = client.readStringUntil('\n'); ln0.trim();
+  String ln1 = client.readStringUntil('\n'); ln1.trim();
+  String ln2 = client.readStringUntil('\n'); ln2.trim();
+
+  if (ln0.startsWith("1 ") && ln1.startsWith("2 ")) {
+    ln2 = ln1;
+    ln1 = ln0;
+    ln0 = String("SAT ") + String(catnr);
+  }
+
+  if (!(ln1.startsWith("1 ") && ln2.startsWith("2 "))) return false;
+
+  strncpy(outName, ln0.c_str(), nameN); outName[nameN - 1] = '\0';
+  strncpy(outL1, ln1.c_str(), l1N);     outL1[l1N - 1] = '\0';
+  strncpy(outL2, ln2.c_str(), l2N);     outL2[l2N - 1] = '\0';
+  return true;
+}
+
+bool updateSlotTLE(int i) {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  if (!satValid(i)) return false;
+
+  char nm[26], l1[72], l2[72];
+  nm[0]=l1[0]=l2[0]='\0';
+
+  bool got = fetchTLE_CelesTrak(sats[i].catnr, nm, sizeof(nm), l1, sizeof(l1), l2, sizeof(l2));
+  if (!got) return false;
+
+  strncpy(sats[i].l1, l1, sizeof(sats[i].l1));
+  strncpy(sats[i].l2, l2, sizeof(sats[i].l2));
+  sats[i].l1[sizeof(sats[i].l1)-1] = '\0';
+  sats[i].l2[sizeof(sats[i].l2)-1] = '\0';
+  sats[i].hasTLE = true;
+
+  saveSatSlotToNVS(i);
+
+  if (i == currentSatIdx) applyCurrentSatToSgp4();
+  return true;
+}
+
+int syncAllSatsIfWifiUp(bool forceNow) {
+  if (!forceNow && didSyncThisBoot) return 0;
+  if (WiFi.status() != WL_CONNECTED) return 0;
+
+  didSyncThisBoot = true;
+
+  tleSyncInProgress = true;
+  drawTleSyncBanner();
+  delay(5);
+
+  int ok = 0;
+  for (int i = 0; i < NUM_SATS; i++) {
+    if (!satValid(i) || !satEnabled(i)) continue;
+
+    drawTleSyncBanner();
+    if (updateSlotTLE(i)) ok++;
+
+    delay(120);
+    yield();
+  }
+
+  if (!useFallbackTime && time(nullptr) >= TIME_OK_EPOCH) lastTleSyncUtc = time(nullptr);
+  else lastTleSyncUtc = 0;
+
+  snprintf(lastTleSyncMsg, sizeof(lastTleSyncMsg), "%d OK", ok);
+  saveConfigToNVS();
+
+  lastPassCalcMs = 0;
+  tleSyncInProgress = false;
+
+  char msg[64];
+  snprintf(msg, sizeof(msg), "TLE sync: %d OK", ok);
+  showOverlay(msg, 1800);
+
+  if (satValid(currentSatIdx) && sats[currentSatIdx].hasTLE) applyCurrentSatToSgp4();
+  needFullRedraw = true;
+  return ok;
+}
+
+// =========================================================
+// WEB CONFIGURATOR UI
+// =========================================================
+static String ipToString(IPAddress ip) {
+  return String(ip[0])+"."+String(ip[1])+"."+String(ip[2])+"."+String(ip[3]);
+}
+
+static String htmlEscape(const String& s) {
+  String o; o.reserve(s.length() + 8);
+  for (size_t i=0;i<s.length();i++) {
+    char c = s[i];
+    if (c=='&') o += "&amp;";
+    else if (c=='<') o += "&lt;";
+    else if (c=='>') o += "&gt;";
+    else if (c=='"') o += "&quot;";
+    else o += c;
+  }
+  return o;
+}
+
+static void httpRedirectHome(const char* msg = nullptr) {
+  String body;
+  body.reserve(512);
+  body += "<!doctype html><html><head><meta charset='utf-8'>"
+          "<meta http-equiv='refresh' content='1;url=/'/>"
+          "<title>Saved</title></head><body style='font-family:sans-serif'>";
+  body += "<h3>";
+  body += (msg ? msg : "Saved");
+  body += "</h3><p>Returning...</p></body></html>";
+  server.send(200, "text/html", body);
+}
+
+static void handleRoot() {
+  String page;
+  page.reserve(18000);
+
+  page += "<!doctype html><html><head><meta charset='utf-8'>"
+          "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+          "<title>Config</title>"
+          "<style>"
+          "body{font-family:system-ui,Arial,sans-serif;margin:16px;}"
+          "fieldset{margin:12px 0;padding:12px;border:1px solid #bbb;border-radius:10px;}"
+          "legend{padding:0 8px;}"
+          "label{display:block;margin:8px 0;}"
+          "input[type=text],select{padding:8px;width:100%;max-width:420px;}"
+          ".btn{padding:10px 14px;border:0;border-radius:10px;background:#222;color:#fff;cursor:pointer;margin-right:8px}"
+          ".btn2{padding:8px 10px;border:1px solid #222;border-radius:10px;background:#fff;color:#222;cursor:pointer;margin-right:6px;text-decoration:none;display:inline-block}"
+          ".small{color:#555;font-size:0.9em}"
+          "table{border-collapse:collapse;width:100%}"
+          "th,td{border-bottom:1px solid #eee;padding:6px 4px;text-align:left;vertical-align:top}"
+          "th{font-size:.9em;color:#555}"
+          "</style></head><body>";
+
+  page += "<h2>Satellite Config</h2>";
+  page += "<div class='small'>IP: <b>" + ipToString(WiFi.localIP()) + "</b></div>";
+
+  page += "<form method='POST' action='/save'>";
+
+  page += "<fieldset><legend>Observer location</legend>";
+  page += "<label>Latitude (deg)<br><input name='lat' type='text' value='" + String(obsLatDeg, 6) + "'></label>";
+  page += "<label>Longitude (deg)<br><input name='lon' type='text' value='" + String(obsLonDeg, 6) + "'></label>";
+  page += "<label>Altitude (m)<br><input name='alt' type='text' value='" + String(obsAltM, 1) + "'></label>";
+  page += "</fieldset>";
+
+  page += "<fieldset><legend>Current satellite</legend>";
+  page += "<label>Select satellite<br><select name='cur'>";
+  for (int i=0;i<NUM_SATS;i++) {
+    if (!satValid(i)) continue;
+    String opt = htmlEscape(String(sats[i].name) + " (NORAD " + String(sats[i].catnr) + ")");
+    page += "<option value='" + String(i) + "'";
+    if (i == currentSatIdx) page += " selected";
+    page += ">";
+    page += opt;
+    page += "</option>";
+  }
+  page += "</select></label></fieldset>";
+
+  page += "<fieldset><legend>Satellite slots (add / remove / edit)</legend>";
+  page += "<div class='small'>To remove: set CATNR to 0 or press Clear. To add: enter a CATNR in an empty slot and enable it.</div>";
+
+  page += "<table><tr><th>#</th><th>En</th><th>Name</th><th>CATNR</th><th>TLE</th><th>Actions</th></tr>";
+  for (int i=0;i<NUM_SATS;i++) {
+    page += "<tr>";
+    page += "<td>" + String(i+1) + "</td>";
+
+    page += "<td><input type='checkbox' name='en" + String(i) + "' value='1'";
+    if (satEnabled(i)) page += " checked";
+    page += "></td>";
+
+    page += "<td><input name='nm" + String(i) + "' type='text' value='" + htmlEscape(String(sats[i].name)) + "'></td>";
+    page += "<td><input name='ct" + String(i) + "' type='text' value='" + String(sats[i].catnr) + "'></td>";
+
+    page += "<td>";
+    if (!satValid(i)) page += "<span class='small'>empty</span>";
+    else page += (sats[i].hasTLE ? "<b>cached</b>" : "<span class='small'>none</span>");
+    page += "</td>";
+
+    page += "<td>";
+    page += "<a class='btn2' href='/updatetle?i=" + String(i) + "'>Update TLE</a>";
+    page += "<a class='btn2' href='/clear?i=" + String(i) + "' onclick=\"return confirm('Clear this slot?')\">Clear</a>";
+    page += "</td>";
+
+    page += "</tr>";
+  }
+  page += "</table>";
+  page += "</fieldset>";
+
+  page += "<button class='btn' type='submit'>Save</button>";
+  page += "<a class='btn2' href='/sync'>Sync enabled</a>";
+  page += "<a class='btn2' href='/reboot' onclick=\"return confirm('Reboot now?')\">Reboot</a>";
+  page += "</form>";
+
+  page += "</body></html>";
+  server.send(200, "text/html", page);
+}
+
+static void handleSave() {
+  if (server.hasArg("lat")) obsLatDeg = server.arg("lat").toDouble();
+  if (server.hasArg("lon")) obsLonDeg = server.arg("lon").toDouble();
+  if (server.hasArg("alt")) obsAltM   = server.arg("alt").toDouble();
+
+  if (obsLatDeg > 90) obsLatDeg = 90;
+  if (obsLatDeg < -90) obsLatDeg = -90;
+  while (obsLonDeg < -180) obsLonDeg += 360;
+  while (obsLonDeg > 180) obsLonDeg -= 360;
+
+  uint32_t newMask = 0;
+
+  for (int i=0;i<NUM_SATS;i++) {
+    String enKey = "en" + String(i);
+    if (server.hasArg(enKey)) newMask |= (1u << i);
+
+    String nmKey = "nm" + String(i);
+    if (server.hasArg(nmKey)) {
+      String nm = server.arg(nmKey);
+      nm.trim();
+      if (nm.length() == 0) nm = "(unnamed)";
+      strncpy(sats[i].name, nm.c_str(), sizeof(sats[i].name));
+      sats[i].name[sizeof(sats[i].name)-1] = '\0';
+    }
+
+    String ctKey = "ct" + String(i);
+    if (server.hasArg(ctKey)) {
+      uint32_t newCat = (uint32_t)server.arg(ctKey).toInt();
+      if (newCat != sats[i].catnr) {
+        sats[i].catnr = newCat;
+        sats[i].l1[0] = sats[i].l2[0] = '\0';
+        sats[i].hasTLE = false;
+
+        if (sats[i].catnr == 0) {
+          newMask &= ~(1u << i);
+          strncpy(sats[i].name, "(empty)", sizeof(sats[i].name));
+          sats[i].name[sizeof(sats[i].name)-1] = '\0';
+        }
+      }
+    }
+
+    saveSatSlotToNVS(i);
+  }
+
+  enabledMask = newMask;
+
+  if (server.hasArg("cur")) {
+    int idx = server.arg("cur").toInt();
+    if (idx >= 0 && idx < NUM_SATS && satValid(idx)) currentSatIdx = idx;
+  }
+
+  if (!satValid(currentSatIdx) || !satEnabled(currentSatIdx) || !sats[currentSatIdx].hasTLE) {
+    currentSatIdx = findFirstEnabledSatWithTLE();
+  }
+
+  saveConfigToNVS();
+  applyCurrentSatToSgp4();
+  lastPassCalcMs = 0;
+
+  showOverlay("Saved", 1200);
+  needFullRedraw = true;
+  httpRedirectHome("Saved");
+}
+
+static void handleSync() { syncNowRequested = true; httpRedirectHome("Sync requested"); }
+
+static void handleUpdateTLE() {
+  int i = server.hasArg("i") ? server.arg("i").toInt() : -1;
+  if (i < 0 || i >= NUM_SATS) { server.send(400, "text/plain", "Bad index"); return; }
+
+  bool ok = updateSlotTLE(i);
+  if (ok) {
+    if (!useFallbackTime && time(nullptr) >= TIME_OK_EPOCH) lastTleSyncUtc = time(nullptr);
+    snprintf(lastTleSyncMsg, sizeof(lastTleSyncMsg), "slot %d OK", i+1);
+    saveConfigToNVS();
+    lastPassCalcMs = 0;
+    showOverlay("TLE updated", 1200);
+    needFullRedraw = true;
+    httpRedirectHome("TLE updated");
+  } else {
+    httpRedirectHome("TLE update failed");
+  }
+}
+
+static void handleClearSlot() {
+  int i = server.hasArg("i") ? server.arg("i").toInt() : -1;
+  if (i < 0 || i >= NUM_SATS) { server.send(400, "text/plain", "Bad index"); return; }
+  clearSatSlot(i);
+  showOverlay("Slot cleared", 1200);
+  needFullRedraw = true;
+  httpRedirectHome("Slot cleared");
+}
+
+static void handleReboot() { server.send(200, "text/plain", "Rebooting..."); delay(250); ESP.restart(); }
+
+static void startWebServerIfNeeded() {
+  if (webStarted) return;
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (wifiPortalActive) return;     // <-- ADDED: don't start normal config server while portal active
+
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/save", HTTP_POST, handleSave);
+  server.on("/sync", HTTP_GET, handleSync);
+  server.on("/updatetle", HTTP_GET, handleUpdateTLE);
+  server.on("/clear", HTTP_GET, handleClearSlot);
+  server.on("/reboot", HTTP_GET, handleReboot);
+  server.onNotFound([]() { server.send(404, "text/plain", "Not found"); });
+
+  server.begin();
+  webStarted = true;
+
+  String ip = ipToString(WiFi.localIP());
+  String msg = "Config: http://" + ip;
+  showOverlay(msg.c_str(), 2500);
+  needFullRedraw = true;
+}
+
+// =========================================================
+// NETWORK STATE MACHINE
+// =========================================================
+void netTick() {
+  netLogPeriodic();
+
+  // If portal is active, keep serving it and avoid STA state machine fights
+  if (wifiPortalActive) {
+    wifiPortalTick();
+    return;
+  }
+
+  startWebServerIfNeeded();
+
+  if (syncNowRequested && WiFi.status() == WL_CONNECTED) {
+    syncNowRequested = false;
+    showOverlay("Syncing now...", 1200);
+    lastSyncAttemptMs = millis();
+    int ok = syncAllSatsIfWifiUp(true);
+    if (ok == 0) {
+      snprintf(lastTleSyncMsg, sizeof(lastTleSyncMsg), "0 OK");
+      saveConfigToNVS();
+    }
+  }
+
+  if (time(nullptr) >= TIME_OK_EPOCH) {
+    if (useFallbackTime) useFallbackTime = false;
+    netState = NET_OK;
+    return;
+  }
+
+  // Choose credentials: prefer saved creds if present, else fall back to compile-time
+  const char* trySsid = (strlen(savedWifiSsid) > 0) ? savedWifiSsid : WIFI_SSID;
+  const char* tryPass = (strlen(savedWifiSsid) > 0) ? savedWifiPass : WIFI_PASS;
+
+  switch (netState) {
+    case NET_IDLE: {
+      if (WiFi.status() == WL_CONNECTED) {
+        netState = NET_WAIT_NTP;
+        netStateSinceMs = millis();
+        break;
+      }
+
+      if (millis() - lastNetAttemptMs >= WIFI_RETRY_MS || lastNetAttemptMs == 0) {
+        lastNetAttemptMs = millis();
+        WiFi.mode(WIFI_STA);
+        wifiReliabilityTuning();
+
+        static uint8_t hardResets = 0;
+        if (beaconTimeouts >= 2 && hardResets < 3) {
+          WiFi.mode(WIFI_OFF);
+          delay(300);
+          WiFi.mode(WIFI_STA);
+          wifiReliabilityTuning();
+          hardResets++;
+          beaconTimeouts = 0;
+        }
+
+        if (strlen(tryPass) == 0) WiFi.begin(trySsid);
+        else WiFi.begin(trySsid, tryPass);
+
+        netState = NET_CONNECTING;
+        netStateSinceMs = millis();
+      }
+    } break;
+
+    case NET_CONNECTING: {
+      wl_status_t st = WiFi.status();
+      if (st == WL_CONNECTED) {
+        netState = NET_WAIT_NTP;
+        netStateSinceMs = millis();
+      } else if (st == WL_NO_SSID_AVAIL || st == WL_CONNECT_FAILED) {
+        wifiFailCount++;
+        netState = NET_IDLE;
+
+        if (wifiFailCount >= WIFI_FAILS_BEFORE_PORTAL) {
+          startWifiPortal();
+          return;
+        }
+      } else if (millis() - netStateSinceMs > WIFI_CONNECT_TIMEOUT_MS) {
+        wifiFailCount++;
+        netState = NET_IDLE;
+
+        if (wifiFailCount >= WIFI_FAILS_BEFORE_PORTAL) {
+          startWifiPortal();
+          return;
+        }
+      }
+    } break;
+
+    case NET_WAIT_NTP: {
+      if (WiFi.status() != WL_CONNECTED) {
+        netState = NET_IDLE;
+        break;
+      }
+
+      if (!sntpStarted) {
+        configTzTime("UTC0", NTP1, NTP2);
+        sntpStarted = true;
+      }
+
+      if (waitForTime(2000)) {
+        useFallbackTime = false;
+        netState = NET_OK;
+        break;
+      }
+
+      if (millis() - netStateSinceMs > NTP_WAIT_TIMEOUT_MS) {
+        sntpStarted = false;
+        netStateSinceMs = millis();
+      }
+    } break;
+
+    case NET_OK:
+    default:
+      break;
+  }
+}
+
+// =========================================================
+// PERIODIC TLE SYNC TICK
+// =========================================================
+void tleSyncTick() {
+  if (TLE_SYNC_INTERVAL_MS == 0) return;
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (useFallbackTime) return;
+
+  uint32_t nowMs = millis();
+  if (nowMs - lastSyncAttemptMs < TLE_SYNC_MIN_GAP_MS) return;
+
+  if (!didSyncThisBoot) {
+    lastSyncAttemptMs = nowMs;
+    syncAllSatsIfWifiUp(true);
+    return;
+  }
+
+  if (lastTleSyncUtc > 0) {
+    time_t nowUtc = time(nullptr);
+    time_t dueUtc = lastTleSyncUtc + (time_t)(TLE_SYNC_INTERVAL_MS / 1000UL);
+    if (nowUtc >= dueUtc) {
+      lastSyncAttemptMs = nowMs;
+      syncAllSatsIfWifiUp(true);
+    }
+  } else {
+    lastSyncAttemptMs = nowMs;
+    syncAllSatsIfWifiUp(true);
+  }
+}
+
+// =========================================================
+// BUTTONS / VIEW NAV
+// =========================================================
+static inline void clearBetweenViews() {
+  tft.fillScreen(TFT_BLACK);
+  lastLine2[0] = lastLine3[0] = '\0';
+  lastTopLine[0] = '\0';
+  needFullRedraw = true;
+}
+
+static void cycleNormalView() {
+  if (viewMode == VIEW_INFO) { viewMode = VIEW_SATLIST; clearBetweenViews(); return; }
+  if (viewMode == VIEW_SATLIST) { viewMode = VIEW_INFO; clearBetweenViews(); return; }
+
+  lastNormalView = viewMode;
+
+  if (viewMode == VIEW_2D) viewMode = VIEW_GLOBE;
+  else if (viewMode == VIEW_GLOBE) viewMode = VIEW_PASSES;
+  else if (viewMode == VIEW_PASSES) viewMode = VIEW_POV;     // skip AIM
+  else if (viewMode == VIEW_POV) viewMode = VIEW_2D;
+  else viewMode = VIEW_2D;
+
+  clearBetweenViews();
+}
+
+static void toggleInfoView() {
+  if (viewMode == VIEW_INFO || viewMode == VIEW_SATLIST) viewMode = lastNormalView;
+  else { lastNormalView = viewMode; viewMode = VIEW_INFO; }
+  clearBetweenViews();
+}
+
+void handleButtons() {
+  uint32_t now = millis();
+
+  bool rawV = digitalRead(BTN_TOGGLE_VIEW);
+  if (rawV != lastBtnViewRaw) { lastBtnViewRaw = rawV; lastBtnViewChangeMs = now; }
+
+  if (now - lastBtnViewChangeMs >= DEBOUNCE_MS) {
+    if (stableBtnView == HIGH && rawV == LOW) {
+      stableBtnView = rawV;
+      viewPressing = true;
+      viewPressStartMs = now;
+      longPressFired = false;
+    } else if (stableBtnView == LOW && rawV == HIGH) {
+      stableBtnView = rawV;
+      if (viewPressing) {
+        viewPressing = false;
+        if (!longPressFired) cycleNormalView();
+      }
+    } else stableBtnView = rawV;
+  }
+
+  if (viewPressing && !longPressFired) {
+    if (now - viewPressStartMs >= LONG_PRESS_MS) {
+      longPressFired = true;
+      toggleInfoView();
+      showOverlay("Info", 900);
+    }
+  }
+
+  bool rawS = digitalRead(BTN_NEXT_SAT);
+  if (rawS != lastBtnSatRaw) { lastBtnSatRaw = rawS; lastBtnSatChangeMs = now; }
+
+  if (now - lastBtnSatChangeMs >= DEBOUNCE_MS) {
+    if (stableBtnSat == HIGH && rawS == LOW) {
+      if (viewMode == VIEW_SATLIST) {
+        satListPage = (satListPage + 1) % satListPagesTotal();
+        needFullRedraw = true;
+        char msg[32];
+        snprintf(msg, sizeof(msg), "Sat list page %u/3", (unsigned)(satListPage + 1));
+        showOverlay(msg, 900);
+      } else {
+        currentSatIdx = findNextEnabledSatWithTLE(currentSatIdx);
+        saveConfigToNVS();
+        applyCurrentSatToSgp4();
+        lastPassCalcMs = 0;
+
+        char msg[64];
+        snprintf(msg, sizeof(msg), "Selected: %s", sats[currentSatIdx].name);
+        showOverlay(msg, 1400);
+        needFullRedraw = true;
+      }
+    }
+    stableBtnSat = rawS;
+  }
+}
+
+// =========================================================
+// TRACK DRAW HELPERS
+// =========================================================
+void drawTrack2D(time_t baseUtc, int startDt, int endDt, uint16_t col, bool colourByVisibility) {
+  int px=0, py=0; bool have=false;
+  for (int dt = startDt; dt <= endDt; dt += STEP_SECONDS) {
+    time_t t = baseUtc + dt;
+    sat.findsat((unsigned long)t);
+
+    int x = lonToX(sat.satLon);
+    int y = latToY(sat.satLat);
+
+    if (have && abs(x - px) < (MAP_W/2)) {
+      if (colourByVisibility) {
+        bool vis = (sat.satEl > 0.0f);
+        tft.drawLine(px, py, x, y, vis ? TFT_GREEN : TFT_ORANGE);
+      } else {
+        tft.drawLine(px, py, x, y, col);
+      }
+    }
+    px=x; py=y; have=true;
+  }
+}
+
+void drawTrackGlobeInto(time_t baseUtc, int startDt, int endDt,
+                        double lat0, double lon0,
+                        uint16_t col, bool colourByVisibility,
+                        int cx, int cy, int r)
+{
+  int px=0, py=0; bool have=false;
+
+  for (int dt = startDt; dt <= endDt; dt += STEP_SECONDS) {
+    time_t t = baseUtc + dt;
+    sat.findsat((unsigned long)t);
+
+    int x,y;
+    if (!globeProjectTo(sat.satLat, sat.satLon, lat0, lon0, x, y, cx, cy, r)) {
+      have = false;
+      continue;
+    }
+
+    if (have) {
+      if (colourByVisibility) {
+        bool vis = (sat.satEl > 0.0f);
+        tft.drawLine(px, py, x, y, vis ? TFT_GREEN : TFT_ORANGE);
+      } else {
+        tft.drawLine(px, py, x, y, col);
+      }
+    }
+
+    px=x; py=y; have=true;
+  }
+}
+
+// =========================================================
+// FULL REDRAW: 2D + GLOBE
+// =========================================================
+void draw2DMapFull(time_t nowUtc) {
+  drawGrid2D();
+
+  tft.fillCircle(lonToX(obsLonDeg), latToY(obsLatDeg), 3, TFT_RED);
+
+  drawTrack2D(nowUtc, -ORBIT_SECONDS, 0, TFT_WHITE, false);
+  drawTrack2D(nowUtc, 0, TRACK_SECONDS, TFT_WHITE, true);
+  drawTrack2D(nowUtc, TRACK_SECONDS, TRACK_SECONDS + ORBIT_SECONDS, TFT_WHITE, false);
+
+  sat.findsat((unsigned long)nowUtc);
+  drawSatIcon2D(lonToX(sat.satLon), latToY(sat.satLat), TFT_WHITE);
+
+  if (tleSyncInProgress) drawTleSyncBanner();
+  else drawOverlayIfActive();
+
+  drawBatteryBadge();
+}
+
+static inline void formatUTC_HHMM(time_t t, char* out, size_t n){
+  struct tm tm{}; gmtime_r(&t, &tm);
+  snprintf(out, n, "%02d:%02d", tm.tm_hour, tm.tm_min);
+}
+
+double elAt(time_t t) { sat.findsat((unsigned long)t); return sat.satEl; }
+double azAt(time_t t) { sat.findsat((unsigned long)t); return normaliseAz(sat.satAz); }
+
+time_t refineCrossing(time_t t0, time_t t1, bool rising) {
+  for (int i=0; i<18; i++) {
+    time_t tm = (t0 + t1) / 2;
+    double em = elAt(tm);
+    if (rising) { if (em > 0) t1 = tm; else t0 = tm; }
+    else        { if (em > 0) t0 = tm; else t1 = tm; }
+  }
+  return (t0 + t1) / 2;
+}
+
+void computeNextPasses(time_t nowUtc) {
+  passCount = 0;
+
+  const int step = 20;
+  const int lookahead = 18 * 3600;
+  const double THRESH_EL = 0.0;
+
+  double prevEl = elAt(nowUtc);
+  bool inPass = (prevEl > THRESH_EL);
+
+  time_t riseT = 0;
+  double maxEl = -1e9;
+  time_t maxT = 0;
+  if (inPass) { riseT = nowUtc; maxEl = prevEl; maxT = nowUtc; }
+
+  for (int s = step; s <= lookahead && passCount < 3; s += step) {
+    time_t t1 = nowUtc + s;
+    double el = elAt(t1);
+
+    if (!inPass) {
+      if (prevEl <= THRESH_EL && el > THRESH_EL) {
+        riseT = refineCrossing(t1 - step, t1, true);
+        inPass = true;
+        maxEl = elAt(riseT);
+        maxT = riseT;
+      }
+    } else {
+      if (el > maxEl) { maxEl = el; maxT = t1; }
+
+      if (prevEl > THRESH_EL && el <= THRESH_EL) {
+        time_t setT = refineCrossing(t1 - step, t1, false);
+
+        time_t riseSample = riseT + 2;
+        time_t setSample  = (setT > 2) ? (setT - 2) : setT;
+
+        PassInfo &p = passList[passCount];
+        p.riseUtc = riseT;
+        p.setUtc  = setT;
+        p.maxEl   = maxEl;
+        p.maxElUtc= maxT;
+        p.azRise  = azAt(riseSample);
+        p.azSet   = azAt(setSample);
+        p.durationSec = (int)(setT - riseT);
+        if (p.durationSec < 0) p.durationSec = 0;
+
+        passCount++;
+        inPass = false;
+      }
+    }
+    prevEl = el;
+  }
+}
+
+// Right-hand info table for globe view
+static void drawGlobeInfoPanel(time_t nowUtc) {
+  tft.fillRect(INFO_X, INFO_Y, INFO_W, INFO_H, TFT_BLACK);
+  tft.drawRect(INFO_X, INFO_Y, INFO_W, INFO_H, TFT_DARKGREY);
+
+  sat.findsat((unsigned long)nowUtc);
+  bool visNow = (sat.satEl > 0.0f);
+  double azNow = normaliseAz(sat.satAz);
+
+  if (millis() - lastPassCalcMs > PASS_RECALC_MS || lastPassCalcMs == 0) {
+    computeNextPasses(nowUtc);
+    lastPassCalcMs = millis();
+  }
+
+  tft.setTextSize(1);
+  int x = INFO_X + 4;
+  int y = INFO_Y + 4;
+
+  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+  tft.setCursor(x, y);
+  char nm[18];
+  strncpy(nm, sats[currentSatIdx].name, sizeof(nm));
+  nm[sizeof(nm)-1] = '\0';
+  tft.print(nm);
+  y += 12;
+
+  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  tft.setCursor(x, y);
+  tft.printf("Az %3.0f  El %3.0f", azNow, sat.satEl);
+  y += 12;
+
+  tft.setCursor(x, y);
+  tft.printf("Vis: %s", visNow ? "YES" : "no");
+  y += 12;
+
+  tft.setCursor(x, y);
+  tft.printf("Orbit: %dm", (int)lround((double)ORBIT_SECONDS / 60.0));
+  y += 12;
+
+  if (passCount > 0) {
+    char st[6], en[6], mx[6];
+    formatUTC_HHMM(passList[0].riseUtc, st, sizeof(st));
+    formatUTC_HHMM(passList[0].setUtc,  en, sizeof(en));
+    formatUTC_HHMM(passList[0].maxElUtc, mx, sizeof(mx));
+
+    tft.setTextColor(TFT_CYAN, TFT_BLACK);
+    tft.setCursor(x, y);
+    tft.print("Next pass");
+    y += 12;
+
+    tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+    tft.setCursor(x, y);
+    tft.printf("%s-%s  %dm", st, en, passList[0].durationSec/60);
+    y += 12;
+
+    uint16_t maxCol = (passList[0].maxEl >= 30.0) ? TFT_GREEN : (passList[0].maxEl >= 10.0 ? TFT_ORANGE : TFT_LIGHTGREY);
+    tft.setTextColor(maxCol, TFT_BLACK);
+    tft.setCursor(x, y);
+    tft.printf("Max %2.0f @%s", passList[0].maxEl, mx);
+    y += 12;
+  } else {
+    tft.setTextColor(TFT_CYAN, TFT_BLACK);
+    tft.setCursor(x, y);
+    tft.print("Next pass");
+    y += 12;
+    tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
+    tft.setCursor(x, y);
+    tft.print("none in 18h");
+    y += 12;
+  }
+
+  tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  tft.setCursor(x, INFO_Y + INFO_H - 14);
+  tft.printf("%.2f %.2f", obsLatDeg, obsLonDeg);
+}
+
+void drawGlobeFull(time_t nowUtc) {
+  const double lat0 = obsLatDeg;
+  const double lon0 = obsLonDeg;
+
+  drawWireGlobeInto(lat0, lon0, G_CX_G, G_CY_G, G_R_G, GLOBE_X, GLOBE_Y, GLOBE_W, GLOBE_H);
+  tft.fillCircle(G_CX_G, G_CY_G, 3, TFT_RED);
+
+  drawTrackGlobeInto(nowUtc, -ORBIT_SECONDS, 0, lat0, lon0, TFT_WHITE, false, G_CX_G, G_CY_G, G_R_G);
+  drawTrackGlobeInto(nowUtc, 0, TRACK_SECONDS, lat0, lon0, TFT_WHITE, true,  G_CX_G, G_CY_G, G_R_G);
+  drawTrackGlobeInto(nowUtc, TRACK_SECONDS, TRACK_SECONDS + ORBIT_SECONDS, lat0, lon0, TFT_WHITE, false, G_CX_G, G_CY_G, G_R_G);
+
+  sat.findsat((unsigned long)nowUtc);
+  int sx, sy;
+  if (globeProjectTo(sat.satLat, sat.satLon, lat0, lon0, sx, sy, G_CX_G, G_CY_G, G_R_G)) {
+    drawSatIconGlobe(sx, sy, TFT_WHITE);
+  }
+
+  drawGlobeInfoPanel(nowUtc);
+
+  if (tleSyncInProgress) drawTleSyncBanner();
+  else drawOverlayIfActive();
+
+  drawBatteryBadge();
+}
+
+// =========================================================
+// TEXT (2D/GLOBE)
+// =========================================================
+void drawTextOnly(time_t nowUtc) {
+  struct tm tmUtc{};
+  gmtime_r(&nowUtc, &tmUtc);
+
+  sat.findsat((unsigned long)nowUtc);
+  bool visNow = (sat.satEl > 0.0f);
+  double azNow = normaliseAz(sat.satAz);
+
+  char topLine[64];
+  snprintf(topLine, sizeof(topLine),
+           "UTC %04d-%02d-%02d %02d:%02d:%02d AZ %3.0f",
+           tmUtc.tm_year + 1900,
+           tmUtc.tm_mon + 1,
+           tmUtc.tm_mday,
+           tmUtc.tm_hour, tmUtc.tm_min, tmUtc.tm_sec,
+           azNow);
+
+  if (strncmp(topLine, lastTopLine, sizeof(lastTopLine)) != 0) {
+    strncpy(lastTopLine, topLine, sizeof(lastTopLine));
+    lastTopLine[sizeof(lastTopLine) - 1] = '\0';
+
+    tft.fillRect(0, TXT_Y, W, 10, TFT_BLACK);
+    tft.setTextSize(1);
+    tft.setTextColor(TFT_WHITE, TFT_BLACK);
+    tft.setCursor(0, TXT_Y);
+    tft.print(topLine);
+  }
+
+  char line2[64];
+  snprintf(line2, sizeof(line2), "%s  %s",
+           useFallbackTime ? "Time:FALLBACK" : "Time:NTP",
+           sats[currentSatIdx].name);
+
+  printLineIfChanged(0, TXT_Y + 12, line2, lastLine2, sizeof(lastLine2),
+                     useFallbackTime ? TFT_ORANGE : TFT_GREEN);
+
+  char line3[64];
+  snprintf(line3, sizeof(line3),
+           "Vis:%s EL %4.1f",
+           visNow ? "YES" : " no",
+           sat.satEl);
+
+  printLineIfChanged(180, TXT_Y + 12, line3, lastLine3, sizeof(lastLine3),
+                     visNow ? TFT_GREEN : TFT_LIGHTGREY);
+
+  drawBatteryBadge();
+}
+
+// =========================================================
+// AIM VIEW (spruced up + no flashing)
+// =========================================================
+static inline float wrap180f(float d) {
+  while (d > 180.0f) d -= 360.0f;
+  while (d < -180.0f) d += 360.0f;
+  return d;
+}
+
+static const int AIM_CX = W / 2;
+static const int AIM_CY = 66;
+static const int AIM_R  = 44;   // smaller than before (was 50)
+
+static inline int clampi(int v, int lo, int hi){ return v<lo?lo:(v>hi?hi:v); }
+
+// Convert az/el to reticle XY (same convention you already use)
+static inline void aimAzElToXY(double azDeg, double elDeg, int cx, int cy, int R, int &x, int &y) {
+  double elClamped = elDeg;
+  if (elClamped > 90) elClamped = 90;
+  if (elClamped < 0)  elClamped = 0;
+
+  double rr = (90.0 - elClamped) / 90.0 * R;   // el=90 centre, el=0 outer ring
+  double a  = deg2rad(azDeg);
+
+  int dx = (int)lround(rr * sin(a));
+  int dy = (int)lround(rr * cos(a));
+  x = cx + dx;
+  y = cy - dy;
+}
+
+static void drawAimArrow(int cx, int cy, int R, double azDeg) {
+  // Arrow length relative to reticle
+  int L = (int)lround(R * 0.35);
+  double a = deg2rad(azDeg);
+
+  int ex = cx + (int)lround(L * sin(a));
+  int ey = cy - (int)lround(L * cos(a));
+
+  // main shaft
+  tft.drawLine(cx, cy, ex, ey, TFT_GREEN);
+
+  // arrow head
+  double aL = a + deg2rad(150.0);
+  double aR = a - deg2rad(150.0);
+  int hx1 = ex + (int)lround((L * 0.25) * sin(aL));
+  int hy1 = ey - (int)lround((L * 0.25) * cos(aL));
+  int hx2 = ex + (int)lround((L * 0.25) * sin(aR));
+  int hy2 = ey - (int)lround((L * 0.25) * cos(aR));
+
+  tft.drawLine(ex, ey, hx1, hy1, TFT_GREEN);
+  tft.drawLine(ex, ey, hx2, hy2, TFT_GREEN);
+
+  // centre dot
+  tft.fillCircle(cx, cy, 2, TFT_GREEN);
+}
+
+static void drawAimPassLine(time_t nowUtc, int cx, int cy, int R) {
+  // Uses your existing sat object; draws future track only (visible portion optional)
+  int px=0, py=0; bool have=false;
+
+  for (int dt = 0; dt <= 8*60; dt += 10) { // 8 minutes ahead, 10s steps (tweak as you like)
+    time_t t = nowUtc + dt;
+    sat.findsat((unsigned long)t);
+
+    double az = normaliseAz(sat.satAz);
+    double el = sat.satEl;
+
+    int x,y;
+    aimAzElToXY(az, el, cx, cy, R, x, y);
+
+    if (have) tft.drawLine(px, py, x, y, TFT_DARKGREY);
+
+    px=x; py=y; have=true;
+  }
+}
+
+void drawAimStatic() {
+  tft.fillScreen(TFT_BLACK);
+  tft.drawRect(0, 0, W, H, TFT_DARKGREY);
+
+  tft.setTextSize(2);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setCursor(0, 0);
+  tft.print("AIM");
+
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+  tft.setCursor(0, 22);
+  tft.print(sats[currentSatIdx].name);
+
+  const int cx = W / 2;
+  const int cy = 66;
+  const int R  = 44;
+
+  tft.fillRect(0, 34, W, 92, TFT_BLACK);
+
+  tft.drawCircle(cx, cy, R,   TFT_DARKGREY);
+  tft.drawCircle(cx, cy, R/2, TFT_DARKGREY);
+  tft.drawFastHLine(cx - R, cy, 2*R, TFT_DARKGREY);
+  tft.drawFastVLine(cx, cy - R, 2*R, TFT_DARKGREY);
+
+  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  tft.setCursor(cx - 3, cy - R - 12); tft.print("N");
+  tft.setCursor(cx + R + 2, cy - 3);  tft.print("E");
+  tft.setCursor(cx - 3, cy + R + 2);  tft.print("S");
+  tft.setCursor(cx - R - 10, cy - 3); tft.print("W");
+
+  tft.fillCircle(cx, cy, 2, TFT_WHITE);
+
+  drawAimPassLine(getNowUtc(), cx, cy, R);
+
+  aimStaticDrawn = true;
+  lastAimDotX = lastAimDotY = -999;
+}
+
+void drawAimViewUpdate(time_t nowUtc) {
+  if (!aimStaticDrawn) drawAimStatic();
+
+  sat.findsat((unsigned long)nowUtc);
+  double satAz = normaliseAz(sat.satAz);
+  double satEl = sat.satEl;
+  bool   vis   = (satEl > 0.0);
+
+  if (millis() - lastPassCalcMs > PASS_RECALC_MS || lastPassCalcMs == 0) {
+    computeNextPasses(nowUtc);
+    lastPassCalcMs = millis();
+  }
+
+  const int cx = W / 2;
+  const int cy = 66;
+  const int R  = 44;
+
+  tft.fillRect(AIM_CX - AIM_R - 6, AIM_CY - AIM_R - 6,
+               (AIM_R * 2) + 12, (AIM_R * 2) + 12, TFT_BLACK);
+
+  tft.drawCircle(AIM_CX, AIM_CY, AIM_R, TFT_DARKGREY);
+  tft.drawCircle(AIM_CX, AIM_CY, AIM_R/2, TFT_DARKGREY);
+  tft.drawFastHLine(AIM_CX - AIM_R, AIM_CY, 2*AIM_R, TFT_DARKGREY);
+  tft.drawFastVLine(AIM_CX, AIM_CY - AIM_R, 2*AIM_R, TFT_DARKGREY);
+  tft.fillCircle(AIM_CX, AIM_CY, 2, TFT_WHITE);
+
+  double elClamped = satEl;
+  if (elClamped > 90) elClamped = 90;
+  if (elClamped < 0)  elClamped = 0;
+  double rr = (90.0 - elClamped) / 90.0 * R;
+
+  double a = deg2rad(satAz);
+  int dx = (int)lround(rr * sin(a));
+  int dy = (int)lround(rr * cos(a));
+  int x = cx + dx;
+  int y = cy - dy;
+
+  tft.fillCircle(x, y, 5, vis ? TFT_GREEN : TFT_ORANGE);
+  lastAimDotX = x;
+  lastAimDotY = y;
+
+  drawAimArrow(cx, cy, R, imu_az_deg);
+
+  tft.fillRect(1, 125, W - 74, 44, TFT_BLACK);
+
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setCursor(4, 128);
+  tft.printf("SAT  Az %3.0f  El %4.1f  %s", satAz, satEl, vis ? "VIS" : "---");
+
+  tft.setCursor(4, 140);
+  if (imu_ok) {
+    float dAz = wrap180f((float)(satAz - imu_az_deg));
+    float dEl = (float)(satEl - imu_el_deg);
+
+    const char* turnDir = (dAz >= 0) ? "RIGHT" : "LEFT ";
+    float turnDeg = fabsf(dAz);
+
+    const char* tiltDir = (dEl >= 0) ? "UP" : "DOWN";
+    float tiltDeg = fabsf(dEl);
+
+    tft.setTextColor(TFT_CYAN, TFT_BLACK);
+    tft.printf("TURN %-5s %3.0f  TILT %-4s %3.0f", turnDir, turnDeg, tiltDir, tiltDeg);
+  } else {
+    tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
+    tft.print("IMU: (not available)  Use POV view");
+  }
+
+  tft.setCursor(4, 152);
+  if (!vis && passCount > 0) {
+    char st[6];
+    formatUTC_HHMM(passList[0].riseUtc, st, sizeof(st));
+    tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+    tft.printf("NEXT %s  Max %.0f deg", st, passList[0].maxEl);
+  } else if (!vis) {
+    tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
+    tft.print("NEXT: none in 18h");
+  } else {
+    tft.setTextColor(TFT_GREEN, TFT_BLACK);
+    tft.print("Tracking now");
+  }
+
+  if (tleSyncInProgress) drawTleSyncBanner();
+  else drawOverlayIfActive();
+
+  drawBatteryBadge();
+}
+
+// PASSES VIEW
+static inline void fmtAz3(double az, char* out, size_t n) {
+  int a = (int)lround(az);
+  if (a < 0) a += 360;
+  if (a >= 360) a -= 360;
+  snprintf(out, n, "%03d", a);
+}
+
+void drawPassesStatic() {
+  tft.fillScreen(TFT_BLACK);
+  tft.drawRect(0, 0, W, H, TFT_DARKGREY);
+
+  tft.fillRect(1, 1, W - 2, 26, TFT_BLACK);
+  tft.setTextSize(2);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setCursor(6, 4);
+  tft.print("Next passes");
+
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+  char nm[18];
+  strncpy(nm, sats[currentSatIdx].name, sizeof(nm));
+  nm[sizeof(nm) - 1] = '\0';
+  int nameX = W - (int)strlen(nm) * 6 - 8;
+  if (nameX < 120) nameX = 120;
+  tft.setCursor(nameX, 10);
+  tft.print(nm);
+
+  const int px = 6;
+  const int py = 30;
+  const int pw = W - 12;
+  const int ph = H - py - 22;
+  tft.drawRect(px, py, pw, ph, TFT_DARKGREY);
+
+  tft.fillRect(px + 1, py + 1, pw - 2, 12, TFT_BLACK);
+  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  tft.setCursor(px + 6, py + 3);
+  tft.print("Start  End   Dur   AzR  AzS   MaxEl");
+
+  passesStaticDrawn = true;
+}
+
+void drawPassesUpdate(time_t nowUtc) {
+  if (!passesStaticDrawn) {
+    for (int i = 0; i < 3; i++) { passRowCache1[i][0] = '\0'; passRowCache2[i][0] = '\0'; }
+    drawPassesStatic();
+  }
+
+  if (millis() - lastPassCalcMs > PASS_RECALC_MS || lastPassCalcMs == 0) {
+    computeNextPasses(nowUtc);
+    lastPassCalcMs = millis();
+  }
+
+  const int margin = 8;
+  const int y0 = 64;
+  const int rowH = 28;
+  const int rowClearH = 24;
+
+  for (int i = 0; i < 3; i++) {
+    char row1[40];
+    char row2[24];
+
+    if (i >= passCount) {
+      snprintf(row1, sizeof(row1), "%d)  --:-- --:--  ---  ---/---", i + 1);
+      snprintf(row2, sizeof(row2), "     Max --.-");
+    } else {
+      const PassInfo &p = passList[i];
+
+      char sStart[6], sEnd[6];
+      formatUTC_HHMM(p.riseUtc, sStart, sizeof(sStart));
+      formatUTC_HHMM(p.setUtc,  sEnd,   sizeof(sEnd));
+
+      int durMin = p.durationSec / 60;
+      if (durMin > 999) durMin = 999;
+
+      snprintf(row1, sizeof(row1),
+               "%d)  %s %s %3dm %3.0f/%3.0f",
+               i + 1, sStart, sEnd, durMin, p.azRise, p.azSet);
+
+      snprintf(row2, sizeof(row2), "     Max %4.1f", p.maxEl);
+    }
+
+    bool changed = (strcmp(row1, passRowCache1[i]) != 0) || (strcmp(row2, passRowCache2[i]) != 0);
+    if (!changed) continue;
+
+    strncpy(passRowCache1[i], row1, sizeof(passRowCache1[i]));
+    passRowCache1[i][sizeof(passRowCache1[i]) - 1] = '\0';
+    strncpy(passRowCache2[i], row2, sizeof(passRowCache2[i]));
+    passRowCache2[i][sizeof(passRowCache2[i]) - 1] = '\0';
+
+    int y = y0 + i * rowH;
+
+    tft.fillRect(margin, y, W - 2*margin, rowClearH, TFT_BLACK);
+
+    tft.setTextSize(1);
+
+    tft.setTextColor(TFT_WHITE, TFT_BLACK);
+    tft.setCursor(margin, y);
+    tft.print(row1);
+
+    uint16_t maxCol = TFT_DARKGREY;
+    if (i < passCount) {
+      double maxEl = passList[i].maxEl;
+      maxCol = (maxEl >= 30.0) ? TFT_GREEN : (maxEl >= 10.0 ? TFT_ORANGE : TFT_LIGHTGREY);
+    }
+    tft.setTextColor(maxCol, TFT_BLACK);
+    tft.setCursor(margin, y + 12);
+    tft.print(row2);
+  }
+
+  drawBatteryBadge();
+  if (tleSyncInProgress) drawTleSyncBanner();
+  else drawOverlayIfActive();
+}
+
+// =========================================================
+// INFO / SAT LIST VIEWS
+// =========================================================
+void drawInfoViewFull() {
+  tft.fillScreen(TFT_BLACK);
+  tft.drawRect(0, 0, W, H, TFT_DARKGREY);
+
+  tft.setTextSize(2);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setCursor(6, 2);
+  tft.print("Info / WiFi");
+
+  tft.setTextSize(1);
+
+  wl_status_t st = WiFi.status();
+  String stStr = String(wlStatusStr(st));
+  String ssid = WiFi.SSID();
+  String ip = (st == WL_CONNECTED) ? ipToString(WiFi.localIP()) : String("0.0.0.0");
+  int rssi = (st == WL_CONNECTED) ? WiFi.RSSI() : 0;
+
+  char lastSyncStr[24];
+  formatUtcDateTime(lastTleSyncUtc, lastSyncStr, sizeof(lastSyncStr));
+
+  int y = 26;
+
+  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  tft.setCursor(6, y); tft.print("SSID: "); tft.setTextColor(TFT_WHITE, TFT_BLACK); tft.print(ssid); y += 12;
+
+  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  tft.setCursor(6, y); tft.print("Status: "); tft.setTextColor(TFT_WHITE, TFT_BLACK); tft.print(stStr); y += 12;
+
+  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  tft.setCursor(6, y); tft.print("IP: "); tft.setTextColor(TFT_WHITE, TFT_BLACK); tft.print(ip); y += 12;
+
+  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  tft.setCursor(6, y); tft.print("RSSI: "); tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  if (st == WL_CONNECTED) { tft.print(rssi); tft.print(" dBm"); } else tft.print("-");
+  y += 12;
+
+  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  tft.setCursor(6, y); tft.print("Time: "); tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.print(useFallbackTime ? "FALLBACK" : "NTP");
+  y += 12;
+
+  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  tft.setCursor(6, y); tft.print("Last Synced: "); tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.print(lastSyncStr);
+  y += 12;
+
+  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  tft.setCursor(6, y); tft.print("Sync result: "); tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.print(lastTleSyncMsg);
+  y += 12;
+
+  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  tft.setCursor(6, y); tft.print("WebCfg: "); tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  if (webStarted && st == WL_CONNECTED) { tft.print("http://"); tft.print(ip); }
+  else tft.print("-");
+  y += 12;
+
+  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  tft.setCursor(6, y);
+  tft.print("IMU: ");
+  tft.setTextColor(imu_ok ? TFT_GREEN : TFT_ORANGE, TFT_BLACK);
+  tft.print(imu_ok ? "OK" : "missing");
+
+  if (tleSyncInProgress) drawTleSyncBanner();
+  else drawOverlayIfActive();
+
+  drawBatteryBadge();
+}
+
+void drawSatListViewFull() {
+  tft.fillScreen(TFT_BLACK);
+  tft.drawRect(0, 0, W, H, TFT_DARKGREY);
+
+  tft.setTextSize(2);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setCursor(6, 2);
+  tft.print("Sat slots");
+
+  tft.setTextSize(1);
+
+  tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  tft.setCursor(W - 36, 6);
+  tft.printf("%u/3", (unsigned)(satListPage + 1));
+
+  char lastSyncStr[24];
+  formatUtcDateTime(lastTleSyncUtc, lastSyncStr, sizeof(lastSyncStr));
+
+  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  tft.setCursor(6, 24);
+  tft.print("Synced: ");
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.print(lastSyncStr);
+
+  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  tft.setCursor(6, 36);
+  tft.print("Result: ");
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.print(lastTleSyncMsg);
+
+  int startIdx = 0, count = 0;
+  satListPageRange(satListPage, startIdx, count);
+
+  int y = 52;
+  for (int k=0;k<count;k++) {
+    int i = startIdx + k;
+    if (i < 0 || i >= NUM_SATS) continue;
+
+    bool en = satEnabled(i);
+    bool valid = satValid(i);
+    bool tle = sats[i].hasTLE;
+
+    uint16_t col = TFT_DARKGREY;
+    if (i == currentSatIdx) col = TFT_YELLOW;
+    else if (valid && en && tle) col = TFT_WHITE;
+    else if (valid && en && !tle) col = TFT_ORANGE;
+    else if (valid && !en) col = TFT_DARKGREY;
+
+    tft.setTextColor(col, TFT_BLACK);
+    tft.setCursor(6, y);
+
+    char flag = '.';
+    if (valid) {
+      if (en) flag = tle ? '*' : '!';
+      else flag = '-';
+    }
+
+    char nm[17];
+    strncpy(nm, sats[i].name, sizeof(nm));
+    nm[sizeof(nm)-1] = '\0';
+
+    char line[64];
+    snprintf(line, sizeof(line), "%02d %c %-16s", i+1, flag, nm);
+    tft.print(line);
+
+    if (valid) {
+      tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
+      tft.setCursor(W - 70, y);
+      tft.printf("%u", (unsigned)sats[i].catnr);
+    }
+
+    y += 10;
+  }
+
+  if (tleSyncInProgress) drawTleSyncBanner();
+  else drawOverlayIfActive();
+
+  drawBatteryBadge();
+}
+
+static inline void bodyToCameraAxes(float bx, float by, float bz,
+                                   float &cx, float &cy, float &cz) {
+  const float b[3] = { bx, by, bz };
+
+  cx = b[CAM_X_AXIS] * (float)CAM_X_SIGN;
+  cy = b[CAM_Y_AXIS] * (float)CAM_Y_SIGN;
+  cz = b[CAM_Z_AXIS] * (float)CAM_Z_SIGN;
+}
+
+// =========================================================
+// =================== IMU POV IMPLEMENTATION ==============
+// =========================================================
+static inline float rad2degf(float r) { return r * 180.0f / (float)M_PI; }
+static inline float deg2radf(float d) { return d * (float)M_PI / 180.0f; }
+static inline float wrap360f(float d) { while (d < 0) d += 360.0f; while (d >= 360.0f) d -= 360.0f; return d; }
+
+static inline void mapWorld(float wx, float wy, float wz, float &ox, float &oy, float &oz) {
+  wx *= (float)WORLD_SIGN_X;
+  wy *= (float)WORLD_SIGN_Y;
+  wz *= (float)WORLD_SIGN_Z;
+
+  float a = deg2radf(WORLD_YAW_OFFSET_DEG);
+  float c = cosf(a), s = sinf(a);
+  ox = c * wx - s * wy;
+  oy = s * wx + c * wy;
+  oz = wz;
+}
+
+static inline void azElToWorldVec(float azDeg, float elDeg, float &wx, float &wy, float &wz) {
+  float az = deg2radf(azDeg);
+  float el = deg2radf(elDeg);
+  float cel = cosf(el);
+  wx = cel * cosf(az);
+  wy = cel * sinf(az);
+  wz = sinf(el);
+}
+
+bool bnoWrite8(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(BNO_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  return Wire.endTransmission(true) == 0;
+}
+
+bool bnoReadLen(uint8_t reg, uint8_t* buf, size_t len) {
+  Wire.beginTransmission(BNO_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  int got = Wire.requestFrom((int)BNO_ADDR, (int)len);
+  if (got != (int)len) return false;
+  for (size_t i=0;i<len;i++) buf[i] = Wire.read();
+  return true;
+}
+
+bool bnoRead8(uint8_t reg, uint8_t &val) { return bnoReadLen(reg, &val, 1); }
+void bnoForcePage0() { bnoWrite8(REG_PAGE_ID, 0x00); }
+
+void bnoSetMode(uint8_t mode) {
+  bnoForcePage0();
+  bnoWrite8(REG_OPR_MODE, 0x00);
+  delay(30);
+  bnoWrite8(REG_OPR_MODE, mode);
+  delay(60);
+}
+
+static void debugPrintBNO055Mode() {
+  bnoForcePage0();
+  uint8_t mode = 0xFF, pwr=0xFF, sys=0xFF;
+  bool ok1 = bnoRead8(REG_OPR_MODE, mode);
+  bool ok2 = bnoRead8(REG_PWR_MODE, pwr);
+  bool ok3 = bnoRead8(REG_SYS_TRIG, sys);
+
+  Serial.printf("[BNO] OPR_MODE=0x%02X (%s)  PWR_MODE=0x%02X  SYS_TRIG=0x%02X  readOK=%d%d%d\n",
+                mode,
+                (mode==0x0C ? "NDOF" :
+                 mode==0x08 ? "IMU" :
+                 mode==0x09 ? "COMPASS" :
+                 mode==0x0A ? "M4G" :
+                 mode==0x0B ? "NDOF_FMC_OFF" :
+                 mode==0x00 ? "CONFIG" : "OTHER"),
+                pwr, sys, ok1, ok2, ok3);
+}
+
+void i2cBusClear() {
+  pinMode(I2C_SCL, OUTPUT_OPEN_DRAIN);
+  pinMode(I2C_SDA, INPUT_PULLUP);
+
+  for (int i=0;i<9;i++) {
+    digitalWrite(I2C_SCL, LOW);  delayMicroseconds(5);
+    digitalWrite(I2C_SCL, HIGH); delayMicroseconds(5);
+    if (digitalRead(I2C_SDA) == HIGH) break;
+  }
+
+  pinMode(I2C_SDA, OUTPUT_OPEN_DRAIN);
+  digitalWrite(I2C_SDA, LOW); delayMicroseconds(5);
+  digitalWrite(I2C_SCL, HIGH); delayMicroseconds(5);
+  digitalWrite(I2C_SDA, HIGH); delayMicroseconds(5);
+}
+
+void initWireFresh() {
+  i2cBusClear();
+  Wire.end();
+  delay(5);
+  Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.setClock(I2C_HZ);
+}
+
+bool waitForChipId(uint32_t timeoutMs) {
+  uint32_t t0 = millis();
+  uint8_t id = 0;
+  while (millis() - t0 < timeoutMs) {
+    if (bnoRead8(REG_CHIP_ID, id) && id == 0xA0) return true;
+    delay(25);
+  }
+  return false;
+}
+
+bool configureBNO() {
+  bnoForcePage0();
+  bnoWrite8(REG_PWR_MODE, 0x00);
+  delay(10);
+
+  bnoSetMode(0x0C);
+
+  uint8_t opr = 0;
+  bnoForcePage0();
+  if (!bnoRead8(REG_OPR_MODE, opr)) return false;
+
+  if (opr != 0x0C) {
+    bnoForcePage0();
+    bnoWrite8(REG_SYS_TRIG, 0x20);
+    delay(800);
+    if (!waitForChipId(1500)) return false;
+
+    bnoForcePage0();
+    bnoWrite8(REG_PWR_MODE, 0x00);
+    delay(10);
+    bnoSetMode(0x0C);
+  }
+
+  uint8_t tmp[8];
+  for (int i=0;i<3;i++) {
+    bnoForcePage0();
+    bnoReadLen(REG_QUAT_LSB, tmp, 8);
+    delay(20);
+  }
+  return true;
+}
+
+static bool imuPresentQuick() {
+  pinMode(I2C_SDA, INPUT_PULLUP);
+  pinMode(I2C_SCL, INPUT_PULLUP);
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.setClock(I2C_HZ);
+
+  Wire.beginTransmission(BNO_ADDR);
+  if (Wire.endTransmission(true) != 0) return false;
+
+  uint8_t id = 0;
+  if (!bnoRead8(REG_CHIP_ID, id)) return false;
+  return (id == 0xA0); // BNO055 chip ID
+}
+
+bool recoverIMU() {
+  initWireFresh();
+  if (!waitForChipId(1500)) return false;
+  return configureBNO();
+}
+
+// Quaternion helpers
+static inline void quatRotate(float w, float x, float y, float z,
+                              float vx, float vy, float vz,
+                              float &ox, float &oy, float &oz) {
+  float tx = 2.0f * (y * vz - z * vy);
+  float ty = 2.0f * (z * vx - x * vz);
+  float tz = 2.0f * (x * vy - y * vx);
+
+  ox = vx + w * tx + (y * tz - z * ty);
+  oy = vy + w * ty + (z * tx - x * tz);
+  oz = vz + w * tz + (x * ty - y * tx);
+}
+
+static inline void worldToCamera(float qw, float qx, float qy, float qz,
+                                 float wx, float wy, float wz,
+                                 float &cxv, float &cyv, float &czv) {
+  float bx, by, bz;
+  quatRotate(qw, -qx, -qy, -qz, wx, wy, wz, bx, by, bz);
+  bodyToCameraAxes(bx, by, bz, cxv, cyv, czv);
+}
+
+static inline bool projectToScreen(float x, float y, float z, int &sx, int &sy) {
+  if (z <= 0.02f) return false;
+  float px = (x / z) * (SCALE * FOV_SCALE);
+  float py = (y / z) * (SCALE * FOV_SCALE);
+
+  int ix = CX + (int)lroundf(px);
+  int iy = CY - (int)lroundf(py);
+
+  if (ix < -20 || ix > SCR_W + 20 || iy < -20 || iy > SCR_H + 20) return false;
+  sx = ix; sy = iy;
+  return true;
+}
+
+void drawReticlePOV() {
+  fb.drawLine(CX - 12, CY, CX + 12, CY, TFT_LIGHTGREY);
+  fb.drawLine(CX, CY - 12, CX, CY + 12, TFT_LIGHTGREY);
+  fb.drawCircle(CX, CY, 10, TFT_DARKGREY);
+}
+
+void drawHorizonThick(float qw, float qx, float qy, float qz) {
+  const int offsets[4][2] = { {0,0}, {1,0}, {0,1}, {1,1} };
+  for (int pass=0; pass<4; pass++) {
+    int oxp = offsets[pass][0], oyp = offsets[pass][1];
+
+    int prevX=0, prevY=0; bool havePrev=false;
+    for (int i=0;i<=STEPS;i++) {
+      float a = (float)i / STEPS * 2.0f * (float)M_PI;
+      float wx = cosf(a), wy = sinf(a), wz = 0.0f;
+
+      float mwx,mwy,mwz;
+      mapWorld(wx,wy,wz,mwx,mwy,mwz);
+
+      float cxv,cyv,czv;
+      worldToCamera(qw,qx,qy,qz, mwx,mwy,mwz, cxv,cyv,czv);
+
+      int sx,sy;
+      bool ok = projectToScreen(cxv,cyv,czv,sx,sy);
+      sx += oxp; sy += oyp;
+
+      if (ok && havePrev) fb.drawLine(prevX, prevY, sx, sy, TFT_LIGHTGREY);
+      havePrev = ok;
+      prevX = sx; prevY = sy;
+    }
+  }
+}
+
+void drawAltitudeRings(float qw, float qx, float qy, float qz) {
+  for (int r=1;r<=ALT_RINGS;r++) {
+    float el = (float)r / (ALT_RINGS + 1) * ((float)M_PI / 2.0f);
+    float wz = sinf(el);
+    float rad = cosf(el);
+
+    int prevX=0, prevY=0; bool havePrev=false;
+    for (int i=0;i<=STEPS;i++) {
+      float a = (float)i / STEPS * 2.0f * (float)M_PI;
+      float wx = rad * cosf(a);
+      float wy = rad * sinf(a);
+
+      float mwx,mwy,mwz;
+      mapWorld(wx,wy,wz,mwx,mwy,mwz);
+
+      float cxv,cyv,czv;
+      worldToCamera(qw,qx,qy,qz, mwx,mwy,mwz, cxv,cyv,czv);
+
+      int sx,sy;
+      bool ok = projectToScreen(cxv,cyv,czv,sx,sy);
+      if (ok && havePrev) fb.drawLine(prevX, prevY, sx, sy, TFT_DARKGREY);
+      havePrev = ok;
+      prevX=sx; prevY=sy;
+    }
+  }
+}
+
+void drawMeridians(float qw, float qx, float qy, float qz) {
+  for (int m=0;m<MERIDIANS;m++) {
+    float lon = (float)m / MERIDIANS * 2.0f * (float)M_PI;
+    float cl = cosf(lon), sl = sinf(lon);
+
+    int prevX=0, prevY=0; bool havePrev=false;
+    for (int i=0;i<=STEPS;i++) {
+      float lat = (float)i / STEPS * (float)M_PI - (float)M_PI/2.0f;
+      float c = cosf(lat);
+      float wz = sinf(lat);
+      float wx = c * cl;
+      float wy = c * sl;
+
+      float mwx,mwy,mwz;
+      mapWorld(wx,wy,wz,mwx,mwy,mwz);
+
+      float cxv,cyv,czv;
+      worldToCamera(qw,qx,qy,qz, mwx,mwy,mwz, cxv,cyv,czv);
+
+      int sx,sy;
+      bool ok = projectToScreen(cxv,cyv,czv,sx,sy);
+      if (ok && havePrev) fb.drawLine(prevX, prevY, sx, sy, TFT_DARKGREY);
+      havePrev = ok;
+      prevX=sx; prevY=sy;
+    }
+  }
+}
+
+void drawCardinalRing(float qw, float qx, float qy, float qz) {
+  struct Card { float wx, wy, wz; const char* label; };
+  const Card cards[4] = {
+    {  1.0f,  0.0f, 0.0f, "N" },
+    {  0.0f,  1.0f, 0.0f, "E" },
+    { -1.0f,  0.0f, 0.0f, "S" },
+    {  0.0f, -1.0f, 0.0f, "W" },
+  };
+
+  fb.setTextFont(2);
+  fb.setTextColor(TFT_CYAN, TFT_BLACK);
+
+  for (int i=0;i<4;i++) {
+    float mwx,mwy,mwz;
+    mapWorld(cards[i].wx, cards[i].wy, cards[i].wz, mwx, mwy, mwz);
+
+    float cxv,cyv,czv;
+    worldToCamera(qw,qx,qy,qz, mwx,mwy,mwz, cxv,cyv,czv);
+
+    int sx,sy;
+    if (!projectToScreen(cxv,cyv,czv,sx,sy)) continue;
+
+    fb.fillCircle(sx, sy, 3, TFT_CYAN);
+    fb.drawCircle(sx, sy, 6, TFT_CYAN);
+
+    int dx = sx - CX, dy = sy - CY;
+    float len = sqrtf((float)dx*dx + (float)dy*dy);
+    if (len < 1) len = 1;
+    float ux = dx / len, uy = dy / len;
+
+    fb.drawString(cards[i].label,
+                  sx + (int)lroundf(14 * ux),
+                  sy + (int)lroundf(14 * uy));
+  }
+}
+
+void drawCalDots(uint8_t cal) {
+  uint8_t sys = (cal >> 6) & 0x03;
+  uint8_t gyr = (cal >> 4) & 0x03;
+  uint8_t acc = (cal >> 2) & 0x03;
+  uint8_t mag = (cal >> 0) & 0x03;
+
+  int x0 = SCR_W - 8;
+  int y0 = 8;
+  auto dot = [&](uint8_t v, int dx) {
+    uint16_t c = (v == 3) ? TFT_GREEN : TFT_YELLOW;
+    fb.fillCircle(x0 - dx, y0, 3, c);
+  };
+  dot(sys, 0); dot(gyr, 10); dot(acc, 20); dot(mag, 30);
+}
+
+void updateFPS() {
+  fps_frames++;
+  uint32_t now = millis();
+  if (fps_last_ms == 0) fps_last_ms = now;
+  uint32_t dt = now - fps_last_ms;
+  if (dt >= 500) {
+    fps_value = (float)fps_frames * 1000.0f / (float)dt;
+    fps_frames = 0;
+    fps_last_ms = now;
+  }
+}
+
+void drawReadouts(float azDeg, float elDeg) {
+  fb.setTextFont(2);
+  fb.setTextColor(TFT_WHITE, TFT_BLACK);
+  fb.setCursor(0, 0);
+  fb.printf("FPS %.1f\n", fps_value);
+  fb.printf("Az  %.1f\n", azDeg);
+  fb.printf("El  %.1f", elDeg);
+}
+
+bool imuReadOnce() {
+  bnoForcePage0();
+
+  uint8_t id = 0;
+  uint8_t qb[8], cal = 0;
+
+  bool ok =
+    bnoRead8(REG_CHIP_ID, id) && (id == 0xA0) &&
+    bnoReadLen(REG_QUAT_LSB, qb, 8) &&
+    bnoReadLen(REG_CALIB, &cal, 1);
+
+  if (!ok) return false;
+
+  int16_t qw_i = (int16_t)((qb[1] << 8) | qb[0]);
+  int16_t qx_i = (int16_t)((qb[3] << 8) | qb[2]);
+  int16_t qy_i = (int16_t)((qb[5] << 8) | qb[4]);
+  int16_t qz_i = (int16_t)((qb[7] << 8) | qb[6]);
+
+  const float qscale = 1.0f / 16384.0f;
+  imu_qw = qw_i * qscale;
+  imu_qx = qx_i * qscale;
+  imu_qy = qy_i * qscale;
+  imu_qz = qz_i * qscale;
+
+  imu_cal = cal;
+
+  float fx, fy, fz;
+  quatRotate(imu_qw, imu_qx, imu_qy, imu_qz, BODY_FWD_X, BODY_FWD_Y, BODY_FWD_Z, fx, fy, fz);
+
+  float fl = sqrtf(fx*fx + fy*fy + fz*fz);
+  if (fl > 1e-6f) { fx/=fl; fy/=fl; fz/=fl; }
+
+  float mfx, mfy, mfz;
+  mapWorld(fx, fy, fz, mfx, mfy, mfz);
+
+  imu_el_deg = rad2degf(asinf(mfz));
+  imu_az_deg = wrap360f(rad2degf(atan2f(mfx, mfy)));
+
+  return true;
+}
+
+// =========================================================
+// TRACK CACHE (Az/El only) + DRAW
+// =========================================================
+static void buildSatelliteTrackCache_AzEl(time_t nowUtc) {
+  trackN = 0;
+  for (int dt=0; dt<=SAT_TRACK_SECS && trackN<TRACK_MAX; dt += SAT_TRACK_STEP_S) {
+    time_t t = nowUtc + dt;
+    sat.findsat((unsigned long)t);
+    trackAz[trackN] = (float)normaliseAz(sat.satAz);
+    trackEl[trackN] = (float)sat.satEl;
+    trackN++;
+  }
+}
+
+static void drawSatelliteTrackProjected(float qw, float qx, float qy, float qz) {
+  if (trackN <= 1) return;
+
+  int prevX=0, prevY=0; bool havePrev=false;
+
+  for (int i=0;i<trackN;i++) {
+    float az = trackAz[i];
+    float el = trackEl[i];
+
+    float wx,wy,wz;
+    azElToWorldVec(az, el, wx, wy, wz);
+
+    float mwx,mwy,mwz;
+    mapWorld(wx,wy,wz,mwx,mwy,mwz);
+
+    float cxv,cyv,czv;
+    worldToCamera(qw,qx,qy,qz, mwx,mwy,mwz, cxv,cyv,czv);
+
+    int sx,sy;
+    bool ok = projectToScreen(cxv,cyv,czv,sx,sy);
+
+    uint16_t col = (el >= 0.0f) ? TFT_GREEN : TFT_DARKGREY;
+    if (ok && havePrev) fb.drawLine(prevX, prevY, sx, sy, col);
+
+    havePrev = ok;
+    prevX=sx; prevY=sy;
+  }
+}
+
+// =========================================================
+// TRIAD (RIGHT)
+// =========================================================
+static void drawTriadRight(float qw,float qx,float qy,float qz) {
+  const int ORGX = 278;
+  const int ORGY = 58;
+  const int LEN  = 22;
+
+  struct Axis { float bx,by,bz; const char* label; uint16_t col; };
+  const Axis axes[3] = {
+    {1,0,0,"X",TFT_RED},
+    {0,1,0,"Y",TFT_GREEN},
+    {0,0,1,"Z",TFT_BLUE}
+  };
+
+  fb.fillCircle(ORGX, ORGY, 2, TFT_LIGHTGREY);
+
+  for (int i=0;i<3;i++){
+    float wx,wy,wz;
+    quatRotate(qw,qx,qy,qz, axes[i].bx,axes[i].by,axes[i].bz, wx,wy,wz);
+
+    int ex = ORGX + (int)lroundf(wx * LEN);
+    int ey = ORGY - (int)lroundf(wy * LEN);
+
+    fb.drawLine(ORGX, ORGY, ex, ey, axes[i].col);
+    fb.fillCircle(ex, ey, 3, axes[i].col);
+
+    fb.setTextFont(2);
+    fb.setTextColor(axes[i].col, TFT_BLACK);
+    fb.drawString(axes[i].label, ex + 6, ey - 6);
+  }
+}
+
+// =========================================================
+// POV: Battery badge in sprite (inset)
+// =========================================================
+static void drawBatteryBadgeFB(){
+  batteryTick();
+
+  const int badgeW = 64;
+  const int badgeH = 16;
+  const int bx = SCR_W - badgeW - 4;
+  const int by = SCR_H - badgeH - 3;
+
+  fb.fillRect(bx, by, badgeW, badgeH, TFT_BLACK);
+
+  int x = bx + 2;
+  int y = by + 3;
+  int bw = 22, bh = 10;
+
+  fb.drawRect(x, y, bw, bh, TFT_LIGHTGREY);
+  fb.fillRect(x + bw, y + 3, 2, 4, TFT_LIGHTGREY);
+
+  int fillw = (int)lroundf((bw - 2) * (clampf(bat_pct,0,100) / 100.0f));
+  uint16_t col = (bat_pct >= 50) ? TFT_GREEN : (bat_pct >= 20 ? TFT_ORANGE : TFT_RED);
+  fb.fillRect(x + 1, y + 1, fillw, bh - 2, col);
+
+  fb.setTextFont(2);
+  fb.setTextColor(TFT_WHITE, TFT_BLACK);
+  fb.setCursor(bx + 28, by + 2);
+  if (bat_pct < 0) fb.print("--%");
+  else fb.printf("%d%%", bat_pct);
+}
+
+// =========================================================
+// SATELLITE ON DOME + POV INFO PANEL
+// =========================================================
+static void drawPOVSatInfoPanel(time_t nowUtc){
+  sat.findsat((unsigned long)nowUtc);
+  bool vis = (sat.satEl > 0.0f);
+  double az = normaliseAz(sat.satAz);
+  double el = sat.satEl;
+
+  if (millis() - lastPassCalcMs > PASS_RECALC_MS || lastPassCalcMs == 0) {
+    computeNextPasses(nowUtc);
+    lastPassCalcMs = millis();
+  }
+
+  const int px = 2;
+  const int py = SCR_H - 52;
+  const int pw = 210;
+  const int ph = 50;
+
+  fb.fillRect(px, py, pw, ph, TFT_BLACK);
+  fb.drawRect(px, py, pw, ph, TFT_DARKGREY);
+
+  fb.setTextFont(2);
+
+  fb.setTextColor(TFT_YELLOW, TFT_BLACK);
+  fb.setCursor(px + 4, py + 2);
+  fb.print(sats[currentSatIdx].name);
+
+  fb.setTextColor(TFT_WHITE, TFT_BLACK);
+  fb.setCursor(px + 4, py + 16);
+  fb.printf("S Az%3.0f El%3.0f %s", az, el, vis ? "VIS" : "---");
+
+  fb.setTextColor(TFT_CYAN, TFT_BLACK);
+  fb.setCursor(px + 4, py + 30);
+  if (passCount > 0) {
+    char st[6];
+    formatUTC_HHMM(passList[0].riseUtc, st, sizeof(st));
+    fb.printf("Next %s  Max %.0f", st, passList[0].maxEl);
+  } else {
+    fb.print("Next: none");
+  }
+}
+
+void drawSatelliteOnDome(float qw, float qx, float qy, float qz, time_t nowUtc) {
+  if (!SAT_DRAW_TRACK && !SAT_DRAW_MARKER) return;
+
+  uint32_t nowMs = millis();
+  if (SAT_DRAW_TRACK && (nowMs - lastTrackBuildMs >= TRACK_BUILD_PERIOD_MS || lastTrackBuildMs == 0)) {
+    lastTrackBuildMs = nowMs;
+    buildSatelliteTrackCache_AzEl(nowUtc);
+  }
+
+  if (SAT_DRAW_TRACK) drawSatelliteTrackProjected(qw, qx, qy, qz);
+
+  sat.findsat((unsigned long)nowUtc);
+  float azNow = (float)normaliseAz(sat.satAz);
+  float elNow = (float)sat.satEl;
+
+  if (SAT_DRAW_MARKER) {
+    float wx, wy, wz;
+    azElToWorldVec(azNow, elNow, wx, wy, wz);
+
+    float mwx, mwy, mwz;
+    mapWorld(wx, wy, wz, mwx, mwy, mwz);
+
+    float cxv, cyv, czv;
+    worldToCamera(qw, qx, qy, qz, mwx, mwy, mwz, cxv, cyv, czv);
+
+    int sx, sy;
+    if (projectToScreen(cxv, cyv, czv, sx, sy)) {
+      uint16_t col = (elNow >= 0.0f) ? TFT_YELLOW : TFT_ORANGE;
+      if (SAT_DRAW_VECTOR) fb.drawLine(CX, CY, sx, sy, TFT_DARKGREY);
+
+      fb.fillCircle(sx, sy, 4, col);
+      fb.drawCircle(sx, sy, 7, col);
+    }
+  }
+}
+
+// =========================================================
+// POV DRAW
+// =========================================================
+void drawPOV() {
+  if (!imu_ok) {
+    fb.fillSprite(TFT_BLACK);
+    fb.setTextFont(2);
+    fb.setTextColor(TFT_RED, TFT_BLACK);
+    fb.setCursor(0, 0);
+    fb.println("IMU not found");
+    fb.println("SDA=43 SCL=44");
+    fb.println("ADDR=0x29");
+    drawBatteryBadgeFB();
+    fb.pushSprite(0, 0);
+    return;
+  }
+
+  fb.fillSprite(TFT_BLACK);
+
+  drawAltitudeRings(imu_qw,imu_qx,imu_qy,imu_qz);
+  drawMeridians(imu_qw,imu_qx,imu_qy,imu_qz);
+  drawHorizonThick(imu_qw,imu_qx,imu_qy,imu_qz);
+  drawCardinalRing(imu_qw,imu_qx,imu_qy,imu_qz);
+  drawReticlePOV();
+  drawCalDots(imu_cal);
+
+  time_t nowUtc = getNowUtc();
+  drawSatelliteOnDome(imu_qw, imu_qx, imu_qy, imu_qz, nowUtc);
+
+  updateFPS();
+  drawReadouts(imu_az_deg, imu_el_deg);
+
+  drawPOVSatInfoPanel(nowUtc);
+  drawBatteryBadgeFB();
+
+  fb.pushSprite(0, 0);
+}
+
+// =========================================================
+// IMU BOOT + TICK
+// =========================================================
+void tryBootIMU(uint32_t maxMs) {
+  uint32_t t0 = millis();
+  imu_ok = false;
+  while (millis() - t0 < maxMs) {
+    if (recoverIMU()) { imu_ok = true; return; }
+    delay(150);
+  }
+}
+
+void imuTick() {
+  if (imu_ok) {
+    if (!imuReadOnce()) {
+      imu_ok = false;
+      imu_nextRetryMs = millis() + imu_retryDelayMs;
+    }
+    return;
+  }
+
+  uint32_t now = millis();
+  if ((int32_t)(now - imu_nextRetryMs) < 0) return;
+
+  // Fast exit if IMU not physically present
+  if (!imuPresentQuick()) {
+    imu_retryDelayMs = (imu_retryDelayMs < IMU_RETRY_MAX_MS)
+                       ? imu_retryDelayMs * 2
+                       : IMU_RETRY_MAX_MS;
+    imu_nextRetryMs = now + imu_retryDelayMs;
+    return;
+  }
+
+  // IMU seems present → do full recovery
+  if (recoverIMU()) {
+    imu_ok = true;
+    imu_retryDelayMs = 1000;
+  } else {
+    imu_retryDelayMs = (imu_retryDelayMs < IMU_RETRY_MAX_MS)
+                       ? imu_retryDelayMs * 2
+                       : IMU_RETRY_MAX_MS;
+  }
+
+  imu_nextRetryMs = now + imu_retryDelayMs;
+}
+
+// =========================================================
+// SETUP / LOOP
+// =========================================================
+void setup() {
+  Serial.begin(115200);
+
+#if ESP_ARDUINO_VERSION_MAJOR >= 2
+  WiFi.onEvent(WiFiEvent);
+#endif
+
+  // ADDED: load WiFi credentials from NVS (before any connect attempts)
+  loadWifiCreds();
+
+  pinMode(PIN_TFT_POWER, OUTPUT);
+  digitalWrite(PIN_TFT_POWER, HIGH);
+
+  pinMode(TFT_BL, OUTPUT);
+  digitalWrite(TFT_BL, HIGH);
+  delay(50);
+
+  pinMode(BTN_TOGGLE_VIEW, INPUT_PULLUP);
+  pinMode(BTN_NEXT_SAT, INPUT_PULLUP);
+
+  analogReadResolution(12);
+  pinMode(PIN_BAT_ADC, INPUT);
+
+  tft.init();
+  tft.setRotation(1);
+  tft.setTextWrap(false, false);
+  tft.fillScreen(TFT_BLACK);
+
+  fb.setColorDepth(16);
+  fb.createSprite(SCR_W, SCR_H);
+  fb.fillSprite(TFT_BLACK);
+  fb.setTextWrap(false);
+
+  fb.setTextFont(2);
+  fb.setTextColor(TFT_CYAN, TFT_BLACK);
+  fb.setCursor(0, 0);
+  fb.println("Booting...");
+  fb.println("IMU check...");
+  fb.pushSprite(0, 0);
+
+  tryBootIMU(2500);
+  if (imu_ok) debugPrintBNO055Mode();
+
+  setFallbackClockStart();
+
+  loadConfigFromNVS();
+  loadSatSlotsFromNVS();
+
+  if (!satValid(currentSatIdx) || !satEnabled(currentSatIdx) || !sats[currentSatIdx].hasTLE) {
+    currentSatIdx = findFirstEnabledSatWithTLE();
+  }
+  applyCurrentSatToSgp4();
+
+  WiFi.mode(WIFI_STA);
+  wifiReliabilityTuning();
+  WiFi.disconnect(false);
+  delay(100);
+
+  scanAndPrintWiFi();
+
+  netState = NET_IDLE;
+  lastNetAttemptMs = 0;
+  netStateSinceMs = millis();
+
+  needFullRedraw = true;
+  lastFullDrawMs = 0;
+
+  lastLine2[0] = lastLine3[0] = '\0';
+  lastTopLine[0] = '\0';
+  lastPassCalcMs = 0;
+
+  aimStaticDrawn = false;
+  lastAimBottom[0] = '\0';
+  lastAimDotX = lastAimDotY = -999;
+
+  passesStaticDrawn = false;
+  lastPassScreenUpdateMs = 0;
+
+  char msg[64];
+  snprintf(msg, sizeof(msg), "Selected: %s", sats[currentSatIdx].name);
+  showOverlay(msg, 1400);
+
+  tft.fillScreen(TFT_BLACK);
+}
+
+void loop() {
+  handleButtons();
+
+  // ADDED: if portal is active, serve it continuously
+  if (wifiPortalActive) {
+    wifiPortalTick();
+  }
+
+  netTick();
+  tleSyncTick();
+
+  // Existing behaviour for normal web server
+  if (webStarted && !wifiPortalActive) server.handleClient();
+
+  imuTick();
+
+  time_t nowUtc = getNowUtc();
+
+  if (viewMode != lastViewMode) {
+    lastViewMode = viewMode;
+    tft.fillScreen(TFT_BLACK);
+    lastLine2[0] = lastLine3[0] = '\0';
+    lastTopLine[0] = '\0';
+
+    if (viewMode == VIEW_PASSES) {
+      passesStaticDrawn = false;
+    }
+
+    if (viewMode == VIEW_AIM) {
+      aimStaticDrawn = false;
+      lastAimBottom[0] = '\0';
+      lastAimDotX = lastAimDotY = -999;
+    }
+    needFullRedraw = true;
+  }
+
+  if (viewMode == VIEW_POV) {
+    drawPOV();
+    yield();
+    return;
+  }
+
+  if (needFullRedraw || (millis() - lastFullDrawMs) > FULL_REDRAW_MS) {
+    needFullRedraw = false;
+    lastFullDrawMs = millis();
+
+    if (viewMode == VIEW_2D) {
+      draw2DMapFull(nowUtc);
+      lastLine2[0] = lastLine3[0] = '\0';
+      lastTopLine[0] = '\0';
+      drawTextOnly(nowUtc);
+
+    } else if (viewMode == VIEW_GLOBE) {
+      drawGlobeFull(nowUtc);
+      lastLine2[0] = lastLine3[0] = '\0';
+      lastTopLine[0] = '\0';
+      drawTextOnly(nowUtc);
+
+    } else if (viewMode == VIEW_PASSES) {
+      drawPassesUpdate(nowUtc);
+
+    } else if (viewMode == VIEW_AIM) {
+      drawAimViewUpdate(nowUtc);
+
+    } else if (viewMode == VIEW_INFO) {
+      drawInfoViewFull();
+
+    } else {
+      drawSatListViewFull();
+    }
+  } else {
+    if (viewMode == VIEW_2D || viewMode == VIEW_GLOBE) {
+      if (millis() - lastTextMs > 100) {
+        lastTextMs = millis();
+        drawTextOnly(nowUtc);
+      }
+
+      sat.findsat((unsigned long)nowUtc);
+      if (viewMode == VIEW_2D) {
+        drawSatIcon2D(lonToX(sat.satLon), latToY(sat.satLat), TFT_WHITE);
+      }
+
+      if (tleSyncInProgress) drawTleSyncBanner();
+      else drawOverlayIfActive();
+
+      drawBatteryBadge();
+
+    } else if (viewMode == VIEW_PASSES) {
+      if (millis() - lastPassScreenUpdateMs > 250) {
+        lastPassScreenUpdateMs = millis();
+        drawPassesUpdate(nowUtc);
+      } else {
+        drawBatteryBadge();
+        if (tleSyncInProgress) drawTleSyncBanner();
+        else drawOverlayIfActive();
+      }
+
+    } else if (viewMode == VIEW_AIM) {
+      if (millis() - lastTextMs > 200) {
+        lastTextMs = millis();
+        drawAimViewUpdate(nowUtc);
+      } else {
+        if (tleSyncInProgress) drawTleSyncBanner();
+        else drawOverlayIfActive();
+        drawBatteryBadge();
+      }
+
+    } else {
+      if (millis() - lastFullDrawMs > 1000) needFullRedraw = true;
+      if (tleSyncInProgress) drawTleSyncBanner();
+      else drawOverlayIfActive();
+      drawBatteryBadge();
+    }
+  }
+
+  delay(20);
+}
+
