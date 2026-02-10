@@ -1,6 +1,6 @@
 #include <WiFi.h>
 #include <time.h>
-#include <TFT_eSPI.h>
+#include <TFT_eSPI.h> // Please update the Library setup file to reflect your board used
 #include <Sgp4.h>
 #include <math.h>
 #include <esp_wifi.h>
